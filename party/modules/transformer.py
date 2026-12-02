@@ -9,6 +9,8 @@ from typing import Callable, Dict, List, Optional, Union
 import torch
 from torch import nn
 from .attention import MultiHeadAttention
+from .kv_cache import KVCache
+from .llama_components import Llama3ScaledRoPE
 
 
 class TransformerSelfAttentionLayer(nn.Module):
@@ -469,6 +471,128 @@ class TransformerDecoder(nn.Module):
         for layer in self.layers:
             layer.reset_cache()
 
+    def delete_caches(self) -> None:
+        """
+        Deletes key-value caches so that subsequent forward passes run uncached.
+        """
+        for module in self.modules():
+            if isinstance(module, MultiHeadAttention):
+                module.delete_cache()
+        self.encoder_max_cache_seq_len = None
+        self.decoder_max_cache_seq_len = None
+
+    @torch.no_grad()
+    def generate(
+        self,
+        encoder_input: Optional[torch.Tensor] = None,
+        *,
+        bos_id: int,
+        eos_id: int = 0,
+        prompts: Optional[List[List[int]]] = None,
+        max_generated_tokens: Optional[int] = None,
+        encoder_caches: Optional[List[tuple[torch.Tensor, torch.Tensor]]] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """
+        Greedy decoding after each line's forced prompt tokens.
+
+        Prompts may differ in length between lines. They are fed one position
+        per step after ``bos_id``. An explicit ``max_generated_tokens`` budget
+        applies after each line's prompt; if ``None``, ``self.max_seq_len``
+        limits the total steps.
+
+        Returns:
+            Labels and confidences ``(lines, length)`` of the generated
+            positions, zero-padded from ``eos_id`` onward. Prompts are not
+            repeated.
+        """
+        if (encoder_input is None) == (encoder_caches is None):
+            raise ValueError('Provide either encoder_input or encoder_caches.')
+        if encoder_input is not None:
+            n, device, cache_dtype = len(encoder_input), encoder_input.device, encoder_input.dtype
+        else:
+            k0 = encoder_caches[0][0]
+            n, device, cache_dtype = len(k0), k0.device, k0.dtype
+        prompts = [list(p) for p in prompts] if prompts is not None else [[]] * n
+        lengths = torch.tensor([len(p) for p in prompts], device=device)
+        longest = max(map(len, prompts), default=0)
+        if max_generated_tokens is None:
+            budget = step_limit = self.max_seq_len
+        else:
+            if type(max_generated_tokens) is not int or max_generated_tokens < 1:
+                raise ValueError('max_generated_tokens must be a positive integer or None.')
+            budget = max_generated_tokens
+            step_limit = longest + budget
+        line_limits = lengths + budget
+        forced = torch.zeros((n, longest), dtype=torch.long, device=device)
+        for row, prompt in zip(forced, prompts):
+            row[:len(prompt)] = torch.tensor(prompt, dtype=torch.long)
+
+        if step_limit > self.max_seq_len:
+            for rope in self.modules():
+                if isinstance(rope, Llama3ScaledRoPE) and step_limit > rope.cache.size(0):
+                    rope_dtype = rope.cache.dtype
+                    # Rebuild in full precision and keep the cache usable during training.
+                    with torch.inference_mode(False), torch.device(device), torch.autocast(device.type, enabled=False):
+                        rope.rope_init(step_limit)
+                        rope.cache = rope.cache.to(dtype=rope_dtype)
+
+        if encoder_caches is None:
+            self.setup_caches(n, cache_dtype,
+                              encoder_max_seq_len=encoder_input.shape[1],
+                              decoder_max_seq_len=step_limit)
+        else:
+            self.decoder_max_cache_seq_len = step_limit
+            self.encoder_max_cache_seq_len = encoder_caches[0][0].shape[2]
+            for module in self.modules():
+                if isinstance(module, TransformerSelfAttentionLayer):
+                    module.attn.setup_cache(n, cache_dtype, max_seq_len=step_limit)
+            cross_layers = [m for m in self.modules() if isinstance(m, TransformerCrossAttentionLayer)]
+            if len(encoder_caches) != len(cross_layers):
+                raise ValueError(f'Expected {len(cross_layers)} encoder caches, got {len(encoder_caches)}.')
+            for layer, (k, v) in zip(cross_layers, encoder_caches):
+                layer.attn.kv_cache = KVCache.from_tensors(k, v)
+                layer.attn.cache_enabled = True
+        positions = torch.arange(step_limit, device=device)
+        token = torch.full((n, 1), bos_id, dtype=torch.long, device=device)
+        done = torch.zeros(n, dtype=torch.bool, device=device)
+        # Avoid per-token CUDA stream synchronizations while stopping immediately on CPU.
+        sync_interval = 1 if device.type == 'cpu' else 8
+        labels, confidences = [], []
+        try:
+            for step in range(step_limit):
+                # KVCache returns only the populated [0, step] prefix, so single-token
+                # lockstep decoding needs neither a causal mask nor an encoder mask.
+                logits = self(token,
+                              encoder_input=encoder_input if step == 0 else None,
+                              input_pos=positions[step:step + 1])
+                probs = logits[:, -1].float().softmax(-1)
+                probs[:, bos_id] = 0
+                if eos_id != 0:
+                    probs[:, 0] = 0
+                confidence, token = probs.max(-1)
+                prompted = step < lengths
+                if step < longest:
+                    token = torch.where(prompted, forced[:, step], token)
+                ended = (token == eos_id) & ~prompted
+                if eos_id != 0:
+                    done |= ended
+                labels.append(token.masked_fill(done, 0))
+                confidences.append(confidence.masked_fill(done, 0))
+                done |= ended | (step + 1 >= line_limits)
+                if ((step + 1) % sync_interval == 0 or step + 1 == step_limit) and done.all():
+                    break
+                token = token.masked_fill(done, 0)[:, None]
+        finally:
+            self.delete_caches()
+        labels, confidences = torch.stack(labels, 1), torch.stack(confidences, 1)
+        if not longest:
+            return labels, confidences
+        width = min(budget, max(0, labels.shape[1] - int(lengths.min())))
+        index = lengths[:, None] + torch.arange(width, device=device)
+        inside = index < labels.shape[1]
+        index = index.clamp(max=labels.shape[1] - 1)
+        return labels.gather(1, index) * inside, confidences.gather(1, index) * inside
+
     @torch.compiler.disable
     def chunked_output(self, last_hidden_state: torch.Tensor) -> List[torch.Tensor]:
         """
@@ -522,16 +646,10 @@ class TransformerDecoder(nn.Module):
             )
 
         if self.caches_are_enabled():
-            if mask is None:
+            if seq_len > 1 and mask is None:
                 raise ValueError(
-                    "KV-caches for self-attention layers are setup for inference mode, causal masks must be provided!"
-                    " Use the `mask` arg to provide a causal mask."
-                )
-
-            if encoder_input is not None and encoder_mask is None:
-                raise ValueError(
-                    "KV-caches for cross-attention/fusion layers are setup for inference mode and you seem to be using"
-                    " encoder_input, causal masks must be provided! Use the `encoder_mask` arg to provide a causal mask."
+                    "KV-caches for self-attention layers are setup for inference mode with multi-token input, "
+                    "causal masks must be provided! Use the `mask` arg to provide a causal mask."
                 )
 
             if input_pos is None:

@@ -1,97 +1,177 @@
-# party
+# party and fête
 
-party is **PA**ge-wise **R**ecognition of **T**ext-**y**. It is a replacement for conventional text recognizers in ATR system using conventional baseline+bounding polygon (where it eliminates the need for bounding polygons) and bounding box line data models. 
+party (PAge-wise Recognition of Text-y) is a line-wise text recognizer using
+the full page image and a line prompt. The prompt can be either a baseline
+(without a bounding polygon) or a bounding box, making it a drop-in replacement
+in most text recognition pipelines.
 
-Party consists of a Swin vision transformer encoder, baseline positional embeddings, and a [tiny Llama decoder](https://github.com/mittagessen/bytellama) trained on octet tokenization.
+fête iterates on party with a smaller model architecture, faster inference, and
+better recognition accuracy. If you don't have a particular reason to use the
+older party models, you should probably default to fête.
 
-![party model functional block diagram](/images/party_diag.png)
+Both models are intended to be robust against slight inaccuracies in the
+line segmentation, a common issue for line-wise recognizers, while retaining
+their visual grounding and traceability of predictions on the written page.
 
-The last iteration of party introduced language tokens to permit steering the model's output toward a specific language on a per-line level during inference. Their use is optional but recommended on difficult material to prevent random switching between languages. When no language tag is given the model will generate one or more tokens indicating which languages it thinks are contained in an individual line.
-
-The base model with language token support is available [here](https://doi.org/10.5281/zenodo.14616980).
-
-While the model performs quite well on languages and scripts that are commonly found in the training data, **it is generally expected that it requires fine-tuning for practical use, in particular to ensure alignment with desired transcription guidelines.**
+party and fête are integrated into kraken through its plugin system.
 
 ## Installation
 
-    $ pip install .
+Install from a checkout of the git repository for the latest development version:
 
-## Fine Tuning
+```sh
+pip install .
+```
 
-Party needs to be trained on datasets precompiled from PageXML or ALTO files containing line-wise transcriptions and baseline information for each line. The binary dataset format is **NOT** compatible with kraken (and pre-language token datasets need to be recompiled) but the process of compilation is fairly similar:
+or directly from PyPI for the latest stable release:
 
-        $ party compile -o dataset.arrow *.xml
+```sh
+pip install party-atr
+```
 
-The language tokens are derived from line-level language metadata in the XML files. If your files do not contain any (most don't) the token will be set to `und`. There is a helper subcommand that can be used to rewrite files and set languages for every line:
+A version of kraken compatible with party will be installed automatically.
 
-        $ party set-lang ces *.xml
+## Recognition
 
-To fine-tune the pretrained base model dataset files in listed in manifest files on all available GPUs:
+Download the pretrained fête base model with `kraken get` or from its Zenodo
+record. [DOI 10.5281/zenodo.24602222](https://doi.org/10.5281/zenodo.24602222)
 
-        $ party train --load-from-repo 10.5281/zenodo.14616980 --workers 32 -t train.lst -e val.lst
+```sh
+kraken get 10.5281/zenodo.24602222
+```
 
-With the default parameters both baseline and bounding box prompts are randomly sampled from the training data. It is suggested that you fine-tune the model with uni-modal line embeddings by only selecting the line format that your segmentation method produces, i.e.:
+Use a party or fête safetensors model with `kraken ocr`. The example below
+transcribes a pre-segmented PageXML or ALTO file and writes ALTO. kraken finds
+the page image through the reference in the input XML. Use the model path
+printed by `kraken get` if you downloaded the model with that command.
 
-        $ party train --load-from-repo 10.5281/zenodo.14616980 -t train.lst -e val.lst --prompt-mode curves
+```sh
+kraken -f xml -a -i in.xml out.xml ocr -m fete.safetensors
+```
 
-or:
+Recognition defaults to baseline prompt; use `--linetype bbox` on `ocr` to use
+bounding box prompts instead. The decoder uses language metadata contained in
+the provided segmentation, either defined on the page- or line-level.
 
-        $ party train --load-from-repo 10.5281/zenodo.14616980 -t train.lst -e val.lst --prompt-mode boxes
+With kraken 7.3 or later, pass model-specific options to `ocr` as
+`-O key=value`:
 
-To continue training from an existing weights file or checkpoint:
+| Option | Models | Default | Effect |
+| --- | --- | --- | --- |
+| `add_lang_token` | party / fête | `true` | Set to `false` to disable language prompts from line or page metadata and let the AR decoder predict the language. |
+| `max_generated_tokens` | party / fête | `512` for party, `256` for fête | Set the per-line AR decoding budget. |
+| `decoder_head` | fête | `ar` | Use `ar` for autoregressive decoding or `ctc` for CTC decoding. The CTC head will usually lag the `AR` head by 2-3pp. |
+| `ctc_guard` | fête | `true` | Set to `false` to disable the CTC fallback for runaway AR output. |
 
-        $ party train --load-from-file best.safetensors -t train.lst -e val.lst
+Example:
 
-It is also possible to resume training, restoring all states:
+```sh
+kraken -f xml -a -i in.xml out.xml ocr -m fete.safetensors -O add_lang_token=False
+```
 
-        $ party train --resume checkpoint_03-0.0640.ckpt
+A peculiarity of fête is that the model is trained with a CTC auxiliary loss.
+This does not only aid in training but can also be used at runtime to guard
+against runaway generation by the autoregressive head by substituting its
+prediction if the length between the two differs substantially. By default,
+this guard is enabled; if an AR transcription exceeds twice the length of the
+CTC transcription + 10 labels, the CTC transcription is used instead.
 
-## Checkpoint conversion
+## Fine-tune and evaluate
 
-Checkpoints need to be converted into a safetensors format before being usable for inference and testing.
+Fine-tuning party / fête on new material is very similar to adapting a standard
+kraken model in that it is integrated in ketos.
 
-        $  ketos convert -o model.safetensors checkpoint.ckpt
+Compile PageXML or ALTO files with line transcriptions and baselines into
+binary dataset files. Include line boundaries when training with box prompts
+so the compiler can derive bounding boxes.
 
-## Inference
+```sh
+party compile -o train.arrow train/*.xml
+party compile -o val.arrow val/*.xml
+```
 
-Inference and testing requires a working [kraken](https://kraken.re) installation. It will be installed automatically alongside party.
+The compiler takes language tags from line-level XML metadata and uses `und`
+for untagged lines. Use the global `--workers` option to compile pages in
+parallel and `--max-side` to limit the longest page edge.
 
-To recognize text in pre-segmented page images in PageXML or ALTO download the base model and then run inference like usual through kraken:
+Training takes manifest files that list all the arrow shards that you want to train on:
 
-        $ kraken get 10.5281/zenodo.14616980
-        Processing ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 100% 518.4/518.4 MB 0:00:00 0:02:01
-        Model dir: /home/mittagessen/.local/share/htrmopo/c4c16bf2-be07-592d-8486-b9b0ef0ac468 (model files: model.safetensors)
-        $ kraken --precision bfloat16 -d cuda:0 -f xml -a -i in.xml out.xml ocr -B 32 -m /home/mittagessen/.local/share/htrmopo/c4c16bf2-be07-592d-8486-b9b0ef0ac468/model.safetensors
+```sh
+ls train.arrow > train.lst
+ls val.arrow > val.lst
+```
 
-The paths to the image file(s) is automatically extracted from the XML input file(s).
+Pass the manifests and a fête weights file to `ketos train`. Training samples
+both baseline and box prompts by default.
 
-Alternatively, party ships its own `ocr` command that exposes the
-party-specific inference options:
+```sh
+ketos train -f binary -i fete.safetensors -t train.lst -e val.lst
+```
 
-        $ party --precision bf16-mixed -d cuda:0 ocr -m 10.5281/zenodo.14616980 -a -i in.xml out.xml -B 32 --add-lang-token
+It is possible to limit the prompt type to baselines or bounding boxes during
+fine-tuning and validation. Generalization across types usually comes with a
+small accuracy penalty so a fine-tuned model that is to be utilized in a specific
+pipeline configuration should be trained with a single prompt type:
 
-As party is a recognition-only model the input **must** be a pre-segmented
-PageXML or ALTO file. The model can be selected either from the
-[HTRMoPo](https://htrmopo.org) repository with `-m` or from a local
-safetensors/checkpoint file with `-l`. If neither is given the base model is
-downloaded automatically. Output serialization defaults to ALTO (`-a`) but
-PageXML (`-x`), hOCR (`-h`), abbyyXML (`-y`), and plain text (`-n`) are
-available as well. Language conditioning can be enabled with
-`--add-lang-token`.
+```sh
+# Baseline prompts
+ketos train -f binary -i fete.safetensors -t train.lst -e val.lst -O prompt_mode=curves
 
-## Testing
+# Bounding-box prompts
+ketos train -f binary -i fete.safetensors -t train.lst -e val.lst -O prompt_mode=boxes
+```
 
-Testing for now only works from binary dataset files. As with for inference curve prompts are selected if the model supports both, but an explicit line prompt type can be selected.
+Add `--resize union` if your training data contains characters outside the
+model's codec. This expands both heads. The new CTC weights are initialized
+randomly and learned through the auxiliary CTC loss during fine-tuning.
 
-        $  party -d cuda:0 test --curves --load-from-file arabic.safetensors  */*.arrow
-        $  party -d cuda:0 test --boxes --load-from-file arabic.safetensors  */*.arrow
-        $  party -d cuda:0 test --curves --load-from-repo 10.5281/zenodo.14616980 */*.arrow
-        $  party -d cuda:0 test --boxes --load-from-repo 10.5281/zenodo.14616980 */*.arrow
+**Do not do this if you don't know what you're doing!** If you want to train a
+new fête or party model from scratch without the existing weights, select the
+architecture explicitly with `--arch fete`:
 
-## Performance
+```sh
+ketos train -f binary --arch fete -t train.lst -e val.lst
+```
 
-Training and inference resource consumption is highly dependent on various optimizations being enabled. Torch compilation which is required for various attention optimizations is enabled per default but lower precision training which isn't supported on CPU needs to be configured manually with `party --precision bf16-mixed ...`. It is possible to reduce training memory requirements substantially by freezing the visual encoder with the `--freeze-encoder` option.
+You can resume an interrupted training run as with standard kraken models:
 
-Moderate speedups on CPU are possible with intra-op parallelism (`party --threads 4 ocr ...`).
+```sh
+ketos train --resume checkpoint.ckpt
+```
 
-Quantization isn't yet supported.
+Training exports the best checkpoint as safetensors. If you want to convert an
+intermediate checkpoint, use `ketos convert`. `ketos test` works as usual to
+evaluate weights on a compiled test set.
+
+```sh
+ketos convert -o model.safetensors checkpoint.ckpt
+ketos test -f binary -m model.safetensors test.arrow
+```
+
+## Changes with fête
+
+Apart from making party more efficient through sampling from the whole page
+feature map, fête replaces party's linear output projection over a byte-based
+vocabulary with a metric head over Unicode code-point labels. For each
+prediction, the autoregressive decoder compares its hidden state with a learned
+prototype for each token, computing the cosine similarity to select the next
+token. 
+
+This approach is intended to allow graph outlier detection and few-shot
+adaptation for new labels. Instead of changing the weights, the prototype map
+can be repartitioned by simply feeding a few transcribed lines through the
+network. This is still experimental and we haven't figured out the optimal
+fine-tuning regime yet. Code for total or partial gradient-free optimization
+will be released once that's done.
+
+## Original party model
+
+The original party architecture is still supported. [Download the Party v4 weights](https://doi.org/10.5281/zenodo.20642057).
+
+```sh
+kraken get 10.5281/zenodo.20642057
+```
+
+Use the model path printed by `kraken get` with the same recognition,
+fine-tuning, and evaluation commands above to keep using the original
+architecture.

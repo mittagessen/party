@@ -46,6 +46,8 @@ def bytellama_vision_decoder(vocab_size: int = TOKEN_NUM,
                              rope_base: int = 10000,
                              encoder_max_seq_len: int = 56700,
                              fusion_interval: int = 3,
+                             cross_norm_eps: float = 1e-6,
+                             output: Optional[nn.Module] = None,
                              pretrained: Optional[str] = None,
                              **kwargs) -> TransformerDecoder:
     """
@@ -71,9 +73,14 @@ def bytellama_vision_decoder(vocab_size: int = TOKEN_NUM,
         intermediate_dim (Optional[int]): intermediate dimension for MLP. If not specified,
             this is computed using :func:`~party.modules.scale_hidden_dim_for_mlp`.
         fusion_interval (int): interval number of layers between fusion layers.
+        cross_norm_eps (float): epsilon of the normalization layers before the
+            fused cross attention and its MLP.
+        output (Optional[nn.Module]): output head replacing the linear
+            projection into token space.
         pretrained (str): huggingface hub identifier of pretrained bytellama
-                          weights. All hyperparameters will except
-                          encoder_max_seq_len will be ignored.
+                          weights. All hyperparameters except vocab_size and
+                          encoder_max_seq_len will be ignored. The token
+                          embeddings are only loaded for the byte vocabulary.
 
     Returns:
         TransformerDecoder: Instantiation of Llama 3.2 vision decoder.
@@ -95,7 +102,6 @@ def bytellama_vision_decoder(vocab_size: int = TOKEN_NUM,
         from huggingface_hub import hf_hub_download
         with open(hf_hub_download(repo_id=pretrained, filename='config.json'), 'r') as fp:
             config.update(json.load(fp))
-            config['vocab_size'] = TOKEN_NUM
 
     head_dim = config['embed_dim'] // config['num_heads']
     num_kv_heads = config['num_kv_heads'] if config['num_kv_heads'] else config['num_heads']
@@ -152,8 +158,8 @@ def bytellama_vision_decoder(vocab_size: int = TOKEN_NUM,
             xattn_layer = TransformerCrossAttentionLayer(
                 attn=xattn,
                 mlp=xattn_mlp,
-                ca_norm=RMSNorm(dim=config['embed_dim']),
-                mlp_norm=RMSNorm(dim=config['embed_dim']),
+                ca_norm=RMSNorm(dim=config['embed_dim'], eps=cross_norm_eps),
+                mlp_norm=RMSNorm(dim=config['embed_dim'], eps=cross_norm_eps),
                 ca_scale=TanhGate(),
                 mlp_scale=TanhGate(),
             )
@@ -163,7 +169,8 @@ def bytellama_vision_decoder(vocab_size: int = TOKEN_NUM,
             layers.append(decoder_layer)
 
     tok_embeddings = nn.Embedding(config['vocab_size'], config['embed_dim'])
-    output_proj = nn.Linear(config['embed_dim'], config['vocab_size'], bias=False)
+    if output is None:
+        output = nn.Linear(config['embed_dim'], config['vocab_size'], bias=False)
 
     decoder = TransformerDecoder(tok_embeddings=tok_embeddings,
                                  layers=layers,
@@ -171,13 +178,15 @@ def bytellama_vision_decoder(vocab_size: int = TOKEN_NUM,
                                  num_heads=config['num_heads'],
                                  head_dim=head_dim,
                                  norm=RMSNorm(config['embed_dim'], eps=1e-05),
-                                 output=output_proj)
+                                 output=output)
 
     if pretrained:
         weight_path = hf_hub_download(repo_id=pretrained, filename='model.safetensors')
         from safetensors import safe_open
         with safe_open(weight_path, framework='pt') as f:
             state_dict = {k: f.get_tensor(k) for k in f.keys()}
+        if config['vocab_size'] != TOKEN_NUM:
+            state_dict = {k: v for k, v in state_dict.items() if not k.startswith(('tok_embeddings.', 'output.'))}
         decoder.load_state_dict(state_dict, strict=False)
 
     return decoder
