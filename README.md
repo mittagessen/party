@@ -26,7 +26,7 @@ A compatible version of kraken (`~=7.3`) is installed automatically.
 
 ## Recognition
 
-Download the pretrained fête base model with `kraken get` or from its [Zenodo record (DOI 10.5281/zenodo.24602222)](https://doi.org/10.5281/zenodo.24602222):
+Download the pretrained fête base model with `kraken get` or from its [Zenodo record (DOI 10.5281/zenodo.24602222)](https://htrmopo.inria.fr/models/10.5281-zenodo.14616980/fete-multilingual-page-level-handwritten-and-printed-text-recognition-model):
 
 ```sh
 kraken get 10.5281/zenodo.24602222
