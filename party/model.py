@@ -17,318 +17,306 @@ Training loop interception helpers
 """
 import torch
 import logging
-import lightning.pytorch as L
+import math
+import torch.nn.functional as F
 
+from copy import deepcopy
 from torch import nn
-from lightning.pytorch.callbacks import EarlyStopping
-from torch.optim import lr_scheduler
-
-from typing import Literal
 
 from torchmetrics.aggregation import MeanMetric
+from typing import Optional, TYPE_CHECKING
+from torch.distributed import ReduceOp, all_reduce, get_world_size, is_initialized
 
-from party.fusion import bytellama_vision_decoder, PartyModel
+from kraken.train.base import KrakenTrainerModule
 
-import timm
+from party.party import PartyModel
+from party.dataset import PartyTextLineDataModule
+from party.optim import configure_recognition_optimizers, get_parameter_groups
+from party.page_data import normalize_text
+from party.recognition_metrics import RecognitionTestScorer
+from party.configs import PartyRecognitionTrainingConfig, PartyRecognitionTrainingDataConfig
+from torchmetrics.text import CharErrorRate, WordErrorRate
+
+if TYPE_CHECKING:
+    from kraken.models import BaseModel
+
 logger = logging.getLogger(__name__)
 
 
-@torch.compile(dynamic=False)
-def model_step(model, criterion, batch):
-    tokens = batch['tokens']
+def _shift_targets(tokens: torch.Tensor, ignore_index: int) -> torch.Tensor:
     # shift the tokens to create targets
     ignore_idxs = torch.full((tokens.shape[0], 1),
-                             criterion.ignore_index,
+                             ignore_index,
                              dtype=tokens.dtype, device=tokens.device)
-    targets = torch.hstack((tokens[..., 1:], ignore_idxs)).reshape(-1)
+    return torch.hstack((tokens[..., 1:], ignore_idxs)).reshape(-1)
 
-    # our tokens already contain BOS/EOS tokens so we just run it
+
+@torch.compile(dynamic=False)
+def model_step(model, tokens, image, curves, boxes, ignore_index):
+    targets = _shift_targets(tokens, ignore_index)
+
+    # our tokens already contain BOS/EOS tokens so we just run them
     # through the model after replacing ignored indices.
-    tokens.masked_fill_(tokens == criterion.ignore_index, 0)
+    tokens = tokens.masked_fill(tokens == ignore_index, 0)
     logits = model(tokens=tokens,
-                   encoder_input=batch['image'],
-                   encoder_curves=batch['curves'],
-                   encoder_boxes=batch['boxes'])
+                   encoder_input=image,
+                   encoder_curves=curves,
+                   encoder_boxes=boxes)
 
     logits = logits.reshape(-1, logits.shape[-1])
-    return criterion(logits, targets)
+    token_loss = F.cross_entropy(logits,
+                                 targets,
+                                 ignore_index=ignore_index,
+                                 reduction='none')
+    valid_mask = targets != ignore_index
+    loss_sum = token_loss.masked_fill(~valid_mask, 0).sum()
+    valid_count = valid_mask.sum()
+    loss = loss_sum / valid_count.clamp_min(1)
+    return loss, loss_sum, valid_count
 
 
-class RecognitionModel(L.LightningModule):
+def _update_loss_metric(metric: MeanMetric,
+                        loss: torch.Tensor,
+                        valid_count: torch.Tensor) -> None:
+    metric.update(loss.detach(), weight=valid_count.detach().to(loss.dtype))
+
+
+def _compute_global_mean(metric: MeanMetric) -> torch.Tensor:
+    loss_sum = metric.mean_value.detach().clone()
+    weight = metric.weight.detach().clone()
+    if is_initialized():
+        all_reduce(loss_sum, op=ReduceOp.SUM)
+        all_reduce(weight, op=ReduceOp.SUM)
+    return loss_sum / weight.clamp_min(1)
+
+
+def _compute_combined_mean(*metrics: MeanMetric) -> torch.Tensor:
+    if not metrics:
+        raise ValueError('No metrics to combine.')
+    loss_sum = metrics[0].mean_value.detach().clone()
+    weight = metrics[0].weight.detach().clone()
+    for m in metrics[1:]:
+        loss_sum = loss_sum + m.mean_value.detach()
+        weight = weight + m.weight.detach()
+    if is_initialized():
+        all_reduce(loss_sum, op=ReduceOp.SUM)
+        all_reduce(weight, op=ReduceOp.SUM)
+    return loss_sum / weight.clamp_min(1)
+
+
+class PartyRecognitionModel(KrakenTrainerModule):
     """
     A LightningModule encapsulating the training setup for a text
     recognition model.
     """
+    _task = 'recognition'
+    _arch = 'party'
+    _model_class = PartyModel
+    _config_class = PartyRecognitionTrainingConfig
+    _data_config_class = PartyRecognitionTrainingDataConfig
+    _data_module_class = PartyTextLineDataModule
+    _monitor = 'val_metric'
+
     def __init__(self,
-                 quit: Literal['fixed', 'early'] = 'fixed',
-                 lag: int = 10,
-                 optimizer: str = 'Mars',
-                 lr: float = 1e-3,
-                 momentum: float = 0.9,
-                 weight_decay: float = 1e-3,
-                 schedule: Literal['cosine', 'exponential', 'step', 'reduceonplateau', 'constant'] = 'cosine',
-                 step_size: int = 10,
-                 gamma: float = 0.1,
-                 sched_factor: float = 0.1,
-                 sched_patience: int = 5,
-                 cos_max: float = 30,
-                 cos_min_lr: float = 1e-4,
-                 warmup: int = 15000,
-                 encoder: str = 'convnextv2_base.fcmae_ft_in22k_in1k',
-                 encoder_input_size: tuple[int, int] = (2560, 1920),
-                 encoder_idxs: list[int] = (2,),
-                 decoder: str = 'mittagessen/bytellama-40m-oscar',
-                 pretrained: bool = True,
-                 freeze_encoder: bool = False,
-                 batch_size: int = 16,
-                 **kwargs):
+                 config: PartyRecognitionTrainingConfig,
+                 model: Optional['BaseModel'] = None):
         super().__init__()
+        self.save_hyperparameters(ignore=['model'])
 
-        self.best_epoch = -1
-        self.best_metric = 0.0
-        self.best_model = None
-
-        self.save_hyperparameters()
-        backbone = timm.create_model(encoder,
-                                     pretrained=pretrained,
-                                     features_only=True,
-                                     out_indices=encoder_idxs)
-
-        encoder_max_seq_len = sum((encoder_input_size[0]//red * encoder_input_size[1] // red) for red in backbone.feature_info.reduction())
-
-        decoder_model = bytellama_vision_decoder(pretrained=decoder if pretrained else None,
-                                                 encoder_max_seq_len=encoder_max_seq_len)
-
-        self.model = PartyModel(encoder=backbone,
-                                decoder=decoder_model,
-                                encoder_embed_dim=backbone.feature_info.channels()[0],
-                                decoder_embed_dim=decoder_model.tok_embeddings.embedding_dim)
-
-        if freeze_encoder:
-            for param in self.model.encoder.parameters():
-                param.requires_grad = False
-            for param in self.model.adapter.parameters():
-                param.requires_grad = False
-
-        self.model.train()
+        if model:
+            self.net = model
+            if 'recognition' not in self.net.model_type:
+                raise ValueError(f'Model {model} is of type {self.net.model_type} while `recognition` is expected.')
+        else:
+            self.net = None
 
         self.criterion = nn.CrossEntropyLoss()
+        self.train_curves_mean = MeanMetric()
+        self.train_boxes_mean = MeanMetric()
+        # character/word error rates of the decoded validation lines per prompt type
+        self.val_cer = nn.ModuleDict({name: CharErrorRate() for name in ('curves', 'boxes', 'all')})
+        self.val_wer = nn.ModuleDict({name: WordErrorRate() for name in ('curves', 'boxes', 'all')})
+
         self.model_step = model_step
 
-        self.val_mean = MeanMetric()
-
     def forward(self, x, curves):
-        return self.model(encoder_input=x,
-                          encoder_curves=curves)
+        return self.net(encoder_input=x, encoder_curves=curves)
 
     def training_step(self, batch, batch_idx):
-        loss = self.model_step(self.model, self.criterion, batch)
-        self.log('train_loss',
+        loss, _, valid_count = self.model_step(self.net,
+                                               batch['tokens'],
+                                               batch['image'],
+                                               batch['curves'],
+                                               batch['boxes'],
+                                               self.criterion.ignore_index)
+        finite_loss = torch.isfinite(loss.detach())
+        if is_initialized():
+            finite_flag = finite_loss.to(dtype=torch.int32)
+            all_reduce(finite_flag, op=ReduceOp.MIN)
+            all_ranks_finite = bool(finite_flag.item())
+        else:
+            all_ranks_finite = bool(finite_loss.item())
+
+        if not all_ranks_finite:
+            sample_index = batch.get('index', 'unknown')
+            if not bool(finite_loss.item()):
+                logger.warning(f'NaN/Inf loss detected at batch {batch_idx}, sample {sample_index}, rank {self.global_rank}; skipping optimizer signal for this batch')
+            zero_loss = loss.new_zeros(())
+            for parameter in self.net.parameters():
+                if parameter.requires_grad:
+                    zero_loss = zero_loss + parameter.sum() * 0.0
+            loss = zero_loss
+        else:
+            if batch['curves'] is not None:
+                _update_loss_metric(self.train_curves_mean, loss, valid_count)
+            else:
+                _update_loss_metric(self.train_boxes_mean, loss, valid_count)
+
+        self.log('train_loss_step',
                  loss,
-                 batch_size=batch['tokens'].shape[0],
                  on_step=True,
-                 on_epoch=True,
+                 on_epoch=False,
                  prog_bar=True,
                  logger=True)
         return loss
 
+    def on_train_epoch_end(self):
+        self.log('train_curves_loss',
+                 _compute_global_mean(self.train_curves_mean),
+                 on_step=False,
+                 on_epoch=True,
+                 prog_bar=False,
+                 logger=True)
+        self.log('train_boxes_loss',
+                 _compute_global_mean(self.train_boxes_mean),
+                 on_step=False,
+                 on_epoch=True,
+                 prog_bar=False,
+                 logger=True)
+        self.log('train_loss',
+                 _compute_combined_mean(self.train_curves_mean, self.train_boxes_mean),
+                 on_step=False,
+                 on_epoch=True,
+                 prog_bar=True,
+                 logger=True)
+        self.train_curves_mean.reset()
+        self.train_boxes_mean.reset()
+
+    def _eval_batch_size(self) -> int:
+        data_config = self.trainer.datamodule.hparams.data_config
+        return data_config.val_batch_size or data_config.batch_size
+
     def validation_step(self, batch, batch_idx):
-        tokens = batch['tokens']
-        # shift the tokens to create targets
-        ignore_idxs = torch.full((tokens.shape[0], 1),
-                                 self.criterion.ignore_index,
-                                 dtype=tokens.dtype, device=tokens.device)
-        targets = torch.hstack((tokens[..., 1:], ignore_idxs)).reshape(-1)
-
-        # our tokens already contain BOS/EOS tokens so we just run it
-        # through the model after replacing ignored indices.
-        tokens.masked_fill_(tokens == self.criterion.ignore_index, 0)
-
-        valid_mask = targets != self.criterion.ignore_index
-
-        batch_size = self.hparams.batch_size
-
-        if batch['curves'] is not None:
-            for batch_tokens, batch_targets, batch_curves in zip(tokens.split(batch_size), targets.split(batch_size), batch['curves'].split(batch_size)):
-                logits = self.model(tokens=tokens,
-                                    encoder_input=batch['image'],
-                                    encoder_curves=batch['curves'],
-                                    encoder_boxes=None)
-
-                logits = logits.reshape(-1, logits.shape[-1])
-                loss = nn.CrossEntropyLoss(reduction='none')(logits, targets)
-                self.val_mean.update(loss[valid_mask])
-
-        if batch['boxes'] is not None:
-            for batch_tokens, batch_targets, batch_boxes in zip(tokens.split(batch_size), targets.split(batch_size), batch['boxes'].split(batch_size)):
-                logits = self.model(tokens=tokens,
-                                    encoder_input=batch['image'],
-                                    encoder_curves=None,
-                                    encoder_boxes=batch['boxes'])
-
-                logits = logits.reshape(-1, logits.shape[-1])
-                loss = nn.CrossEntropyLoss(reduction='none')(logits, targets)
-                self.val_mean.update(loss[valid_mask])
-        return loss
+        config = self.hparams.config
+        languages = batch['languages'] if config.add_lang_token else None
+        batch_size = self._eval_batch_size()
+        for mode in ('curves', 'boxes'):
+            if batch[mode] is None:
+                continue
+            preds = [text for text, _, _ in self.net.predict_string(encoder_input=batch['image'],
+                                                                    languages=languages,
+                                                                    batch_size=batch_size,
+                                                                    max_generated_tokens=config.max_generated_tokens,
+                                                                    **{mode: batch[mode]})]
+            for name in (mode, 'all'):
+                self.val_cer[name].update(preds, batch['texts'])
+                self.val_wer[name].update(preds, batch['texts'])
 
     def on_validation_epoch_end(self):
         if not self.trainer.sanity_checking:
-            self.log('val_metric', self.val_mean.compute(), on_step=False, on_epoch=True, prog_bar=True, logger=True, sync_dist=True)
+            # the same metrics on every process, as computing them synchronizes
+            prompt_mode = self.trainer.datamodule.hparams.data_config.prompt_mode
+            for name in ('curves', 'boxes'):
+                if prompt_mode in (name, 'both'):
+                    self.log(f'val_{name}_accuracy', 1.0 - self.val_cer[name].compute(), on_step=False, on_epoch=True)
+            accuracy = 1.0 - self.val_cer['all'].compute()
+            self.log('val_accuracy', accuracy, on_step=False, on_epoch=True, prog_bar=True)
+            self.log('val_word_accuracy', 1.0 - self.val_wer['all'].compute(), on_step=False, on_epoch=True)
+            self.log('val_metric', accuracy, on_step=False, on_epoch=True)
             self.log('global_step', self.global_step, on_step=False, on_epoch=True, prog_bar=False, logger=True, sync_dist=True)
-        self.val_mean.reset()
+        for metric in (*self.val_cer.values(), *self.val_wer.values()):
+            metric.reset()
 
-    def save_checkpoint(self, filename):
-        self.trainer.save_checkpoint(filename)
+    def on_test_epoch_start(self):
+        self._test_scorer = RecognitionTestScorer(self.device)
+
+    def test_step(self, batch, batch_idx):
+        if batch is None:
+            return
+        config = self.hparams.config
+        data_config = self.trainer.datamodule.hparams.data_config
+        languages = batch['languages'] if config.add_lang_token else None
+        preds = self.net.predict_string(encoder_input=batch['image'],
+                                        curves=batch['curves'],
+                                        boxes=batch['boxes'],
+                                        languages=languages,
+                                        batch_size=self._eval_batch_size(),
+                                        max_generated_tokens=config.max_generated_tokens)
+        for (pred_text, _, _), target in zip(preds, batch['texts']):
+            pred_text = normalize_text(pred_text, data_config.normalization,
+                                       data_config.normalize_whitespace, reorder=False)
+            self._test_scorer.update(pred_text, target)
+
+    def on_test_epoch_end(self):
+        self.test_metrics = self._test_scorer.compute()
+
+    def setup(self, stage: Optional[str] = None):
+        if stage in [None, 'fit']:
+            if self.net is None:
+                self.net = PartyModel(image_size=self.trainer.datamodule.hparams.data_config.image_size,
+                                      pretrained=not self.hparams.config.train_from_scratch)
+
+            if self.hparams.config.freeze_encoder:
+                for param in self.net.nn['encoder'].parameters():
+                    param.requires_grad = False
+                for param in self.net.nn['adapter'].parameters():
+                    param.requires_grad = False
+
+    def on_save_checkpoint(self, checkpoint):
+        super().on_save_checkpoint(checkpoint)
+        # after kraken appended this validation's metrics to the model
+        checkpoint['_model_metrics'] = deepcopy(self.net.user_metadata.get('metrics', []))
+
+    def _post_load_checkpoint(self, checkpoint: dict) -> None:
+        super()._post_load_checkpoint(checkpoint)
+        self.net.user_metadata['metrics'] = checkpoint.get('_model_metrics', [])
+
+    def _build_net_from_checkpoint(self, checkpoint: dict) -> PartyModel:
+        """
+        Reconstructs the model from the checkpoint's configuration here and
+        not in setup() as otherwise the weight loading will fail.
+        """
+        data_config = checkpoint['datamodule_hyper_parameters']['data_config']
+        return PartyModel(image_size=data_config.image_size, pretrained=False)
 
     @classmethod
-    def load_from_repo(cls, id=None, *args, **kwargs):
+    def load_from_repo(cls,
+                       id: str,
+                       config: PartyRecognitionTrainingConfig):
         """
-        Loads weights from a huggingface hub repository.
+        Loads weights from HTRMoPo.
         """
         from htrmopo import get_model
-        from safetensors.torch import load_file
-
-        module = cls(*args, **kwargs, pretrained=False)
 
         model_path = get_model(id) / 'model.safetensors'
-        module.model.load_state_dict(load_file(model_path))
-        module.model.train()
-        return module
+        return cls.load_from_weights(path=model_path, config=config)
 
-    @classmethod
-    def load_from_safetensors(cls, file=None, *args, **kwargs):
-        """
-        Loads weights from a huggingface hub repository.
-        """
-        from safetensors.torch import load_file
-
-        module = cls(*args, **kwargs, pretrained=False)
-        module.model.load_state_dict(load_file(file))
-        module.model.train()
-        return module
-
-    def configure_callbacks(self):
-        callbacks = []
-        if self.hparams.quit == 'early':
-            callbacks.append(EarlyStopping(monitor='val_metric',
-                                           mode='min',
-                                           patience=self.hparams.lag,
-                                           stopping_threshold=1.0))
-
-        return callbacks
-
-    # configuration of optimizers and learning rate schedulers
-    # --------------------------------------------------------
-    #
-    # All schedulers are created internally with a frequency of step to enable
-    # batch-wise learning rate warmup. In lr_scheduler_step() calls to the
-    # scheduler are then only performed at the end of the epoch.
     def configure_optimizers(self):
-        return _configure_optimizer_and_lr_scheduler(self.hparams,
-                                                     self.model,
-                                                     loss_tracking_mode='min')
+        world_size = get_world_size() if is_initialized() else 1
+        per_rank_batches = self.trainer.datamodule.train_set.dataset.num_batches // world_size
+        accumulate = max(1, self.hparams.config.accumulate_grad_batches)
+        steps_per_epoch = max(1, math.ceil(per_rank_batches / accumulate))
+        return configure_recognition_optimizers(self, len_train_set=steps_per_epoch)
 
     def optimizer_step(self, epoch, batch_idx, optimizer, optimizer_closure):
-        # update params
-        optimizer.step(closure=optimizer_closure)
-
-        # linear warmup between 0 and the initial learning rate `lr` in `warmup`
-        # steps.
-        if self.hparams.warmup and self.trainer.global_step < self.hparams.warmup:
-            lr_scale = min(1.0, float(self.trainer.global_step + 1) / self.hparams.warmup)
-            for pg in optimizer.param_groups:
-                if 'lr_scale' in pg:
-                    lr_scale = pg['lr_scale'] * lr_scale
-                if self.hparams.optimizer not in ['Adam8bit', 'Adam4bit', 'AdamW8bit', 'AdamW4bit', 'AdamWFp8']:
-                    pg['lr'] = lr_scale * self.hparams.lr
-                else:
-                    pg['lr'].fill_(lr_scale * self.hparams.lr)
+        # AdamW+Muon bakes warmup into its LambdaLR schedule
+        if self.hparams.config.optimizer == 'AdamW+Muon':
+            optimizer.step(closure=optimizer_closure)
+        else:
+            super().optimizer_step(epoch, batch_idx, optimizer, optimizer_closure)
 
     def lr_scheduler_step(self, scheduler, metric):
-        if not self.hparams.warmup or self.trainer.global_step >= self.hparams.warmup:
-            # step OneCycleLR each batch if not in warmup phase
-            if isinstance(scheduler, lr_scheduler.OneCycleLR):
-                scheduler.step()
-            # step every other scheduler epoch-wise
-            elif self.trainer.is_last_batch:
-                if metric is None:
-                    scheduler.step()
-                else:
-                    scheduler.step(metric)
-
-
-def _configure_optimizer_and_lr_scheduler(hparams, model, loss_tracking_mode='min'):
-    optimizer = hparams.get("optimizer")
-    lr = hparams.get("lr")
-    momentum = hparams.get("momentum")
-    weight_decay = hparams.get("weight_decay")
-    schedule = hparams.get("schedule")
-    gamma = hparams.get("gamma")
-    cos_max = hparams.get("cos_max")
-    cos_min_lr = hparams.get("cos_min_lr")
-    step_size = hparams.get("step_size")
-    sched_factor = hparams.get("sched_factor")
-    sched_patience = hparams.get("sched_patience")
-    completed_epochs = hparams.get("completed_epochs", 0)
-
-    encoder_params = []
-    rest_params = []
-
-    for name, param in model.named_parameters():
-        if not param.requires_grad:
-            continue
-        if 'encoder' in name:
-            encoder_params.append(param)
+        if self.hparams.config.optimizer == 'AdamW+Muon':
+            scheduler.step()
         else:
-            rest_params.append(param)
-
-    param_groups = [{'params': encoder_params, 'lr': lr / 10.},
-                    {'params': rest_params, 'lr': lr}]
-
-    # XXX: Warmup is not configured here because it needs to be manually done in optimizer_step()
-    logger.debug(f'Constructing {optimizer} optimizer (lr: {lr}, momentum: {momentum})')
-    if optimizer in ['Adam', 'AdamW']:
-        optim = getattr(torch.optim, optimizer)(param_groups, lr=lr, weight_decay=weight_decay)
-    elif optimizer in ['Adam8bit', 'Adam4bit', 'AdamW8bit', 'AdamW4bit', 'AdamWFp8']:
-        import torchao.prototype.low_bit_optim
-        optim = getattr(torchao.prototype.low_bit_optim, optimizer)(param_groups, lr=lr, weight_decay=weight_decay)
-    elif optimizer == 'Mars':
-        from timm.optim import Mars
-        optim = Mars(param_groups, lr=lr, weight_decay=weight_decay, caution=True)
-    else:
-        optim = getattr(torch.optim, optimizer)(param_groups,
-                                                lr=lr,
-                                                momentum=momentum,
-                                                weight_decay=weight_decay)
-    lr_sched = {}
-    if schedule == 'exponential':
-        lr_sched = {'scheduler': lr_scheduler.ExponentialLR(optim, gamma, last_epoch=completed_epochs-1),
-                    'interval': 'step'}
-    elif schedule == 'cosine':
-        lr_sched = {'scheduler': lr_scheduler.CosineAnnealingLR(optim,
-                                                                cos_max,
-                                                                cos_min_lr,
-                                                                last_epoch=completed_epochs-1),
-                    'interval': 'step'}
-    elif schedule == 'step':
-        lr_sched = {'scheduler': lr_scheduler.StepLR(optim, step_size, gamma, last_epoch=completed_epochs-1),
-                    'interval': 'step'}
-    elif schedule == 'reduceonplateau':
-        lr_sched = {'scheduler': lr_scheduler.ReduceLROnPlateau(optim,
-                                                                mode=loss_tracking_mode,
-                                                                factor=sched_factor,
-                                                                patience=sched_patience),
-                    'interval': 'step'}
-    elif schedule != 'constant':
-        raise ValueError(f'Unsupported learning rate scheduler {schedule}.')
-
-    ret = {'optimizer': optim}
-    if lr_sched:
-        ret['lr_scheduler'] = lr_sched
-
-    if schedule == 'reduceonplateau':
-        lr_sched['monitor'] = 'val_accuracy'
-        lr_sched['strict'] = False
-        lr_sched['reduce_on_plateau'] = True
-
-    return ret
+            super().lr_scheduler_step(scheduler, metric)

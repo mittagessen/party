@@ -8,7 +8,7 @@ import math
 import torch
 
 from torch import nn
-from typing import List, Optional
+from typing import Optional
 
 from .feed_forward import FeedForward
 
@@ -21,72 +21,6 @@ def llama3_mlp(dim: int, hidden_dim: int) -> FeedForward:
     down_proj = nn.Linear(hidden_dim, dim, bias=False)
     up_proj = nn.Linear(dim, hidden_dim, bias=False)
     return FeedForward(gate_proj=gate_proj, down_proj=down_proj, up_proj=up_proj)
-
-
-class Llama3VisionProjectionHead(nn.Module):
-    """Projection transformer to adapt the output of a
-    pretrained frozen encoder (CLIP) to a pretrained decoder model.
-    For example, nn.Sequential(CLIP(), Llama3VisionProjectionHead()).
-
-    Args:
-        layers (nn.Module): Transformer Decoder layers
-        output (nn.Module): Output linear layer. Input dim is
-            (num_hidden + 1) * encoder_dim and output is decoder_dim.
-        num_hidden_inputs (int): Number of expected hidden state inputs
-    """
-
-    def __init__(
-        self,
-        layers: nn.Module,
-        output: nn.Module,
-        num_hidden_inputs: int = 0,
-    ) -> None:
-        super().__init__()
-        self.layers = nn.ModuleList(layers)
-        self.output = output
-        self.num_hidden = num_hidden_inputs
-
-    def forward(
-        self,
-        x: torch.Tensor,
-        hidden_states: Optional[List[torch.Tensor]] = None,
-    ) -> torch.Tensor:
-        """
-        Args:
-            x (torch.Tensor): input tensor with shape [b x i x t x e x d]
-            hidden_states (Optional[List[torch.Tensor]]): list of hidden states
-                from the encoder. Each hidden state has the same shape as x.
-
-        Returns:
-            Tensor: output tensor of a sequence of embedings [b x s x d]
-                where sequence length is num_imgs*num_tiles+num_embeds
-
-        Notation used for tensor shapes:
-            - b: batch size
-            - i: number of images
-            - t: number of tiles (where a single image is broken into multiple tiles)
-            - e: number of embeds per tile (e.g. CLS embed + patch embeds, etc.)
-            - s: sequence length computed by i*t*e
-            - d: embed dim
-        """
-        bsz, imgs, tiles, embeds, dim = x.shape
-
-        # apply transformer layers
-        x = x.view(bsz * imgs, tiles * embeds, dim)
-        for layer in self.layers:
-            x = layer(x)
-        x = x.view(bsz, imgs, tiles, embeds, dim)
-
-        # interleave hidden states and cat with x
-        if self.num_hidden > 0:
-            hidden_states = torch.stack(hidden_states, dim=-1)
-            hidden_states = hidden_states.view(bsz, imgs, tiles, embeds, -1)
-            x = torch.cat([x, hidden_states], dim=-1)
-
-        # shape [b x s x d]
-        x = self.output(x).reshape(bsz, imgs * tiles * embeds, -1)
-
-        return x
 
 
 def scale_hidden_dim_for_mlp(dim: int, multiple_of: int = 256) -> int:
@@ -154,7 +88,7 @@ class Llama3ScaledRoPE(nn.Module):
         self.is_cache_built = False
         self.rope_init()
 
-    def rope_init(self):
+    def rope_init(self, cache_length: Optional[int] = None):
         """
         Warning: this is called in recipes before torch.compile,
         so that the cache is built in advance.
@@ -177,7 +111,7 @@ class Llama3ScaledRoPE(nn.Module):
             self.old_context_len,
         )
         self.register_buffer("theta", theta, persistent=False)
-        self.build_rope_cache(self.max_seq_len)
+        self.build_rope_cache(self.max_seq_len if cache_length is None else cache_length)
         self.is_cache_built = True
 
     def build_rope_cache(self, max_seq_len: int = 4096) -> None:

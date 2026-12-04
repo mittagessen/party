@@ -38,56 +38,38 @@ class KVCache(nn.Module):
         self.register_buffer(
             "v_cache", torch.zeros(cache_shape, dtype=dtype), persistent=False
         )
-        self.register_buffer(
-            "cache_pos", torch.arange(0, cache_shape[2]), persistent=False
-        )
         self.batch_size = batch_size
+        self._size = 0
+
+    @classmethod
+    def from_tensors(cls, k: torch.Tensor, v: torch.Tensor) -> "KVCache":
+        """Wrap precomputed ``(batch_size, num_kv_heads, seq_len, head_dim)`` tensors."""
+        cache = cls.__new__(cls)
+        nn.Module.__init__(cache)
+        cache.register_buffer("k_cache", k, persistent=False)
+        cache.register_buffer("v_cache", v, persistent=False)
+        cache.batch_size = k.shape[0]
+        cache._size = k.shape[2]
+        return cache
 
     def reset(self) -> None:
-        """Reset the cache to zero."""
+        """Reset the cache position to zero."""
         self.k_cache.zero_()
         self.v_cache.zero_()
-        self.cache_pos -= self.size
+        self._size = 0
 
     @property
     def size(self) -> int:
-        return self.cache_pos[0].item()
+        return self._size
+
+    def get(self, batch_size: int) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return the populated prefix ``[0, size)`` of the cache."""
+        return self.k_cache[:batch_size, :, :self._size], self.v_cache[:batch_size, :, :self._size]
 
     def update(
         self, k_val: torch.Tensor, v_val: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Update KV cache with the new ``k_val``, ``v_val`` and return the updated cache.
-
-        Note:
-            When updating the KV cache, it is assumed that subsequent updates should update key-value
-            positions in consecutive sequence positions. If you wish to update cache values which have
-            already been filled, use ``.reset()``, which will reset the cache to the zero-th position.
-
-        Example:
-            >>> cache = KVCache(batch_size=2, max_seq_len=16, num_kv_heads=4, head_dim=32, dtype=torch.bfloat16)
-            >>> keys, values = torch.ones((2, 4, 8, 32)), torch.ones((2, 4, 8, 32))
-            >>> cache.update(keys, values)
-            >>> # now positions 0 through 7 are filled
-            >>> cache.size
-            >>> 8
-            >>> keys, values = torch.ones((2, 4, 1, 32)), torch.ones((2, 4, 1, 32))
-            >>> cache.update(keys, values)
-            >>> # this will fill at position 8
-            >>> cache.size
-            >>> 9
-
-        Args:
-            k_val (torch.Tensor): Current key tensor with shape [B, H, S, D]
-            v_val (torch.Tensor): Current value tensor with shape [B, H, S, D]
-
-        Returns:
-            Tuple[torch.Tensor, torch.Tensor]: Updated key and value cache tensors, respectively.
-
-        Raises:
-            AssertionError: if the sequence length of ``k_val`` is longer than the maximum cache sequence length.
-            ValueError: if the batch size of the new key (or value) tensor is greater than the batch size
-                used during cache setup.
-        """
+        """Update KV cache with the new ``k_val``, ``v_val`` and return the populated prefix."""
         bsz, _, seq_len, _ = k_val.shape
         if bsz > self.k_cache.shape[0]:
             raise ValueError(
@@ -95,20 +77,9 @@ class KVCache(nn.Module):
                 f", but found new key tensors with batch size {k_val.shape[0]}!"
             )
 
-        assert (self.cache_pos[0] + seq_len) <= self.k_cache.shape[2]
-        k_out = self.k_cache
-        v_out = self.v_cache
-
-        k_out[:, :, self.cache_pos[:seq_len]] = k_val
-        v_out[:, :, self.cache_pos[:seq_len]] = v_val
-
-        # forward cache_pos seq_len positions along
-        # cache_pos starts at (0, 1, 2, 3, 4, 5, ...)
-        # an update of seq_len = 5 tokens brings it to
-        # (5, 6, 7, 8, 9, ...)
-        # this allows us to track the current position in the cache
-        # after the last update in a compile-friendly way without any dynamism
-        # e.g. relying on an int size tracker, or re-creating cache_pos every time
-        self.cache_pos += seq_len
-
-        return k_out, v_out
+        end = self._size + seq_len
+        assert end <= self.k_cache.shape[2]
+        self.k_cache[:bsz, :, self._size:end] = k_val.to(self.k_cache.dtype)
+        self.v_cache[:bsz, :, self._size:end] = v_val.to(self.v_cache.dtype)
+        self._size = end
+        return self.k_cache[:bsz, :, :end], self.v_cache[:bsz, :, :end]
