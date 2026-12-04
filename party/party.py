@@ -120,13 +120,13 @@ class PartyModel(nn.Module, RecognitionBaseModel):
         super().__init__()
         # Older metadata may contain a variant; party has a fixed architecture.
         kwargs.pop('model_variant', None)
+        pretrained = kwargs.pop('pretrained', False)
 
         self.user_metadata: dict[str, Any] = {'accuracy': [],
                                               'metrics': []}
         self.user_metadata.update(kwargs)
 
         image_size = kwargs['image_size']
-        pretrained = kwargs.get('pretrained', True)
 
         # 1. Build encoder
         timm.layers.use_fused_attn(experimental=True)
