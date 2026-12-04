@@ -1,5 +1,5 @@
 #
-# Copyright 2024 Benjamin Kiessling
+# Copyright 2026 Benjamin Kiessling
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,315 +13,184 @@
 # or implied. See the License for the specific language governing
 # permissions and limitations under the License.
 """
-Utility functions for data loading and training of VGSL networks.
+Augmentation for party and fête training.
 """
 import math
+import numpy as np
 
-import torch
-
+from PIL import Image, ImageFilter
+from typing import Callable, Optional
 from torchvision.transforms import v2
-from torchvision.transforms.v2 import functional as F
-from torchvision.transforms.functional import InterpolationMode, _get_perspective_coeffs
-from typing import Callable
+
+from party.geometry import bezier_points, to_curve
+
+__all__ = ['PageAugmenter', 'bezier_points', 'map_line']
+
+# probability of a random resized crop, a rotation, and a perspective warp per page
+GEOMETRIC_PROBABILITY = 0.1
 
 
-def _transform_points(points: torch.Tensor, matrix: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+def _inside(points):
+    return ((points >= 0) & (points <= 1)).all(-1)
+
+
+def _apply(maps, points):
     """
-    Maps normalized prompt coordinates through the same geometric transform as
-    the page image.
-
-    Torchvision's image warps use inverse mapping internally, so prompt points
-    must be transformed with the inverse matrix as well to stay aligned.
+    Maps normalized points through page maps, returning them and whether
+    they stay on the page.
     """
-    w, h = size
-    dtype = points.dtype
-    device = points.device
-
-    if matrix.shape[0] == 2:
-        pad_row = torch.tensor([[0.0, 0.0, 1.0]], dtype=matrix.dtype, device=matrix.device)
-        matrix = torch.cat([matrix, pad_row], dim=0)
-        matrix = torch.inverse(matrix)[:2, :]
-    else:
-        matrix = torch.inverse(matrix)
-
-    scale = torch.tensor([w, h], dtype=dtype, device=device)
-    hom_points = torch.cat([points * scale,
-                            torch.ones((points.shape[0], 1), dtype=dtype, device=device)],
-                           dim=-1)
-    mapped = (matrix.to(dtype=dtype, device=device) @ hom_points.T).T
-    if matrix.shape[0] == 3:
-        mapped = mapped[:, :2] / mapped[:, 2, None]
-    else:
-        mapped = mapped[:, :2]
-    return mapped / scale
+    visible = np.ones(len(points), dtype=bool)
+    for page_map in maps:
+        points, seen = page_map(points)
+        visible &= seen & _inside(points)
+    return points, visible & _inside(points)
 
 
-def _points_within_image(points: torch.Tensor, eps: float = 1e-6) -> bool:
-    return bool(torch.isfinite(points).all() and
-                torch.all(points >= -eps) and
-                torch.all(points <= 1.0 + eps))
+def _box_outline(box, count=8):
+    x0, y0, x1, y1 = box
+    t = np.linspace(0, 1, count, endpoint=False)
+    return np.concatenate([np.stack([x0 + (x1 - x0) * t, np.full(count, y0)], -1),
+                           np.stack([np.full(count, x1), y0 + (y1 - y0) * t], -1),
+                           np.stack([x1 - (x1 - x0) * t, np.full(count, y1)], -1),
+                           np.stack([np.full(count, x0), y1 - (y1 - y0) * t], -1)])
 
 
-def _box_to_corners(bbox: torch.Tensor) -> torch.Tensor:
-    xy_min = bbox[0]
-    xy_max = bbox[1]
-    return torch.stack([xy_min,
-                        torch.stack([xy_max[0], xy_min[1]]),
-                        xy_max,
-                        torch.stack([xy_min[0], xy_max[1]])],
-                       dim=0)
-
-
-def _box_from_corners(corners: torch.Tensor, eps: float = 1e-6) -> torch.Tensor | None:
-    if not _points_within_image(corners, eps=eps):
-        return None
-
-    xy_min = corners.min(dim=0).values
-    xy_max = corners.max(dim=0).values
-    size = xy_max - xy_min
-    if torch.any(size <= eps):
-        return None
-
-    center = 0.5 * (xy_min + xy_max)
-    bbox = torch.stack([xy_min, xy_max, center, size], dim=0)
-    return bbox.clamp(0.0, 1.0)
-
-
-def _crop_points(points: torch.Tensor,
-                 offset: torch.Tensor,
-                 crop_size: torch.Tensor,
-                 source_size: torch.Tensor) -> torch.Tensor:
-    offset = offset.to(dtype=points.dtype, device=points.device)
-    crop_size = crop_size.to(dtype=points.dtype, device=points.device)
-    source_size = source_size.to(dtype=points.dtype, device=points.device)
-    return ((points * source_size) - offset) / crop_size
-
-
-def _crop_bbox(bbox: torch.Tensor,
-               offset: torch.Tensor,
-               crop_size: torch.Tensor,
-               source_size: torch.Tensor) -> torch.Tensor | None:
-    corners = _crop_points(_box_to_corners(bbox), offset, crop_size, source_size)
-    return _box_from_corners(corners)
-
-
-def _transform_bbox(bbox: torch.Tensor,
-                    matrix: torch.Tensor,
-                    size: tuple[int, int]) -> torch.Tensor | None:
-    corners = _transform_points(_box_to_corners(bbox), matrix, size)
-    return _box_from_corners(corners)
-
-
-def _line_points(curve: torch.Tensor | None,
-                 bbox: torch.Tensor | None) -> torch.Tensor:
-    if curve is not None:
-        return curve
-    if bbox is not None:
-        return _box_to_corners(bbox)
-    raise ValueError('Line needs either curve or bbox geometry.')
-
-
-def _transform_lines(
-    lines: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]],
-    point_transform: Callable[[torch.Tensor], torch.Tensor],
-    box_transform: Callable[[torch.Tensor], torch.Tensor | None],
-) -> list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]]:
-    transformed_lines = []
-    for tokens, curve, bbox in lines:
-        is_valid = True
-        if curve is not None:
-            curve = point_transform(curve)
-            if not _points_within_image(curve):
-                is_valid = False
-            else:
-                curve = curve.clamp(0.0, 1.0)
-        if bbox is not None:
-            bbox = box_transform(bbox)
-            if bbox is None:
-                is_valid = False
-        if is_valid:
-            transformed_lines.append((tokens, curve, bbox))
-    return transformed_lines
-
-
-def _sample_int_inclusive(low: int, high: int) -> int:
-    if low >= high:
-        return low
-    return int(torch.randint(low, high + 1, (1,)).item())
-
-
-class RandomResizedCrop(torch.nn.Module):
-    def __init__(self,
-                 size: tuple[int, int],
-                 scale: tuple[float, float] = (0.5, 1.0),
-                 ratio: tuple[float, float] = (0.75, 1.3333333333333333),
-                 interpolation=InterpolationMode.BILINEAR,
-                 p: float = 0.1,
-                 max_attempts: int = 8):
-        super().__init__()
-        self.size = size
-        self.scale = scale
-        self.ratio = ratio
-        self.interpolation = interpolation
-        self.p = p
-        self.max_attempts = max_attempts
-
-    def forward(self,
-                image: torch.Tensor,
-                lines: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]]
-                ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]]]:
-        if torch.rand(1) >= self.p or not lines:
-            return image, lines
-
-        orig_h, orig_w = image.shape[-2:]
-        source_size = torch.tensor([orig_w, orig_h], dtype=torch.float32)
-
-        for _ in range(self.max_attempts):
-            _, ref_curve, ref_bbox = lines[torch.randint(len(lines), (1,)).item()]
-            ref_points = _line_points(ref_curve, ref_bbox).to(dtype=torch.float32)
-            ref_points = ref_points * source_size
-            ref_min = ref_points.min(dim=0).values
-            ref_max = ref_points.max(dim=0).values
-
-            _, _, h, w = v2.RandomResizedCrop.get_params(image, self.scale, self.ratio)
-            if (ref_max[0] - ref_min[0]).item() > w or (ref_max[1] - ref_min[1]).item() > h:
-                continue
-
-            left_min = max(0, math.ceil((ref_max[0] - w).item()))
-            left_max = min(orig_w - w, math.floor(ref_min[0].item()))
-            top_min = max(0, math.ceil((ref_max[1] - h).item()))
-            top_max = min(orig_h - h, math.floor(ref_min[1].item()))
-            if left_min > left_max or top_min > top_max:
-                continue
-
-            left = _sample_int_inclusive(left_min, left_max)
-            top = _sample_int_inclusive(top_min, top_max)
-            offset = torch.tensor([left, top], dtype=torch.float32)
-            crop_size = torch.tensor([w, h], dtype=torch.float32)
-            transformed_lines = _transform_lines(
-                lines,
-                point_transform=lambda pts: _crop_points(pts, offset, crop_size, source_size),
-                box_transform=lambda box: _crop_bbox(box, offset, crop_size, source_size),
-            )
-            if transformed_lines:
-                image = F.resized_crop(image, top, left, h, w, self.size, self.interpolation)
-                return image, transformed_lines
-
-        return image, lines
-
-
-class RandomRotation(torch.nn.Module):
-    def __init__(self,
-                 degrees: tuple[float, float] = (-5.0, 5.0),
-                 interpolation=InterpolationMode.BILINEAR,
-                 p: float = 0.1):
-        super().__init__()
-        self.degrees = degrees
-        self.interpolation = interpolation
-        self.p = p
-
-    def forward(self,
-                image: torch.Tensor,
-                lines: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]]
-                ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]]]:
-        if torch.rand(1) >= self.p or not lines:
-            return image, lines
-
-        original_image = image
-        angle = torch.empty(1).uniform_(self.degrees[0], self.degrees[1]).item()
-        image = F.rotate(image, angle, self.interpolation)
-
-        h, w = image.shape[-2:]
-        center_x = w / 2
-        center_y = h / 2
-        angle_rad = math.radians(angle)
-        cos_a = math.cos(angle_rad)
-        sin_a = math.sin(angle_rad)
-        matrix = torch.tensor([[cos_a, -sin_a, center_x - center_x * cos_a + center_y * sin_a],
-                               [sin_a, cos_a, center_y - center_x * sin_a - center_y * cos_a]],
-                              dtype=torch.float32)
-
-        transformed_lines = _transform_lines(
-            lines,
-            point_transform=lambda pts: _transform_points(pts, matrix, (w, h)),
-            box_transform=lambda box: _transform_bbox(box, matrix, (w, h)),
-        )
-        if not transformed_lines:
-            return original_image, lines
-        return image, transformed_lines
-
-
-class RandomPerspectiveWarp(torch.nn.Module):
-    def __init__(self,
-                 distortion_scale: float = 0.2,
-                 interpolation=InterpolationMode.BILINEAR,
-                 p: float = 0.1):
-        super().__init__()
-        self.distortion_scale = distortion_scale
-        self.interpolation = interpolation
-        self.p = p
-
-    def forward(self,
-                image: torch.Tensor,
-                lines: list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]]
-                ) -> tuple[torch.Tensor, list[tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]]]:
-        if torch.rand(1) >= self.p or not lines:
-            return image, lines
-
-        original_image = image
-        h, w = image.shape[-2:]
-        startpoints, endpoints = v2.RandomPerspective.get_params(w, h, self.distortion_scale)
-        image = F.perspective(image, startpoints, endpoints, self.interpolation)
-
-        a, b, c, d, e, f, g, h_ = _get_perspective_coeffs(startpoints, endpoints)
-        matrix = torch.tensor([[a, b, c],
-                               [d, e, f],
-                               [g, h_, 1.0]],
-                              dtype=torch.float32)
-
-        transformed_lines = _transform_lines(
-            lines,
-            point_transform=lambda pts: _transform_points(pts, matrix, (w, h)),
-            box_transform=lambda box: _transform_bbox(box, matrix, (w, h)),
-        )
-        if not transformed_lines:
-            return original_image, lines
-        return image, transformed_lines
-
-
-class Augmenter(torch.nn.Module):
+def map_line(line: dict, maps: list[Callable], size: tuple[int, int]) -> Optional[dict]:
     """
-    An augmenter that combines geometric and photometric transformations.
+    Maps a line's geometry through page maps on a (width, height) page.
+
+    Returns None if the line leaves the page.
     """
-    def __init__(self,
-                 image_size: tuple[int, int] = (2560, 1920)):
-        super().__init__()
-        self.image_size = image_size
-        self.resize = v2.Resize(image_size, interpolation=InterpolationMode.BILINEAR)
-        self.crop = RandomResizedCrop(size=image_size, p=0.1)
-        self.rotate = RandomRotation(p=0.1)
-        self.perspective = RandomPerspectiveWarp(p=0.1)
+    size = np.asarray(size, dtype=np.float32)
+    mapped = dict(line)
+    if line.get('curve') is not None:
+        points, visible = _apply(maps, bezier_points(line['curve'], 32))
+        if not visible.all() or (curve := to_curve(points * size, size)) is None:
+            return None
+        mapped['curve'] = curve
+    if line.get('bbox') is not None:
+        points, visible = _apply(maps, _box_outline(np.asarray(line['bbox'][:4], dtype=np.float32)))
+        if not visible.all():
+            return None
+        low, high = points.min(0), points.max(0)
+        if (high <= low).any():
+            return None
+        mapped['bbox'] = np.r_[low, high, (low + high) / 2, high - low].astype(np.float32).tolist()
+    return mapped
 
-        self.photometric_transforms = v2.Compose([v2.ColorJitter(brightness=0.5, contrast=0.5, saturation=0.5, hue=0.1),
-                                                  v2.RandomGrayscale(),
-                                                  v2.GaussianBlur(kernel_size=3)])
 
-    def forward(self, image, lines) -> tuple[torch.Tensor, list]:
+def _blur(image, sigma):
+    """
+    party's 3x3 Gaussian blur in PIL, as torchvision's PIL path is slow.
+    """
+    weights = np.exp(-np.arange(-1, 2) ** 2 / (2 * sigma ** 2))
+    kernel = np.outer(weights, weights)
+    return image.filter(ImageFilter.Kernel((3, 3), (kernel / kernel.sum()).ravel().tolist(), scale=1))
+
+
+def _fill(image):
+    return tuple(int(v) for v in np.median(np.asarray(image.reduce(16)).reshape(-1, 3), 0))
+
+
+def _homography(source, target):
+    """
+    3x3 matrix mapping four source points onto four target points.
+    """
+    rows = []
+    for (x, y), (u, v) in zip(source, target):
+        rows.append([x, y, 1, 0, 0, 0, -u * x, -u * y, u])
+        rows.append([0, 0, 0, x, y, 1, -v * x, -v * y, v])
+    rows = np.asarray(rows, dtype=np.float64)
+    h = np.linalg.solve(rows[:, :8], rows[:, 8])
+    return np.append(h, 1).reshape(3, 3)
+
+
+class PageAugmenter:
+    """
+    party's augmentation of a training page and its lines' geometry.
+
+    Colour jitter, random grayscale and blur on every page, and a random
+    resized crop around a line, a rotation of up to 5 degrees, and a
+    perspective warp.
+    """
+    def __init__(self):
+        self.photometric = v2.Compose([v2.ColorJitter(brightness=0.5, contrast=0.5, saturation=0.5, hue=0.1),
+                                       v2.RandomGrayscale()])
+
+    def __call__(self, image: Image.Image, lines: list[dict]):
+        rng = np.random.default_rng()
+        original, maps = (image, lines), []
+        width, height = image.size
+        for transform in (self._crop, self._rotate, self._perspective):
+            if rng.random() < GEOMETRIC_PROBABILITY:
+                image, page_map = transform(image, lines, maps, rng)
+                if page_map is not None:
+                    maps.append(page_map)
+        if maps:
+            lines = [line for line in (map_line(line, maps, (width, height)) for line in lines) if line is not None]
+            if not lines:
+                return original
+        return _blur(self.photometric(image), rng.uniform(0.1, 2.0)), lines
+
+    def _crop(self, image, lines, maps, rng):
         """
-        Args:
-            image:
-            lines: list of tuples.
-
-        Returns:
-
+        Random resized crop around a line, resized to the page.
         """
-        image = v2.ToImage()(image)
-        if tuple(image.shape[-2:]) != tuple(self.image_size):
-            image = self.resize(image)
-        image = self.photometric_transforms(image)
-        image, lines = self.crop(image, lines)
-        image, lines = self.rotate(image, lines)
-        image, lines = self.perspective(image, lines)
-        if tuple(image.shape[-2:]) != tuple(self.image_size):
-            image = self.resize(image)
-        return image, lines
+        width, height = image.size
+        reference = lines[rng.integers(len(lines))]
+        if reference.get('bbox') is not None:
+            outline = _box_outline(np.asarray(reference['bbox'][:4], dtype=np.float32))
+        elif reference.get('curve') is not None:
+            outline = bezier_points(reference['curve'])
+        else:
+            return image, None
+        outline, visible = _apply(maps, outline)
+        if not visible.all():
+            return image, None
+        (x0, y0), (x1, y1) = outline.min(0) * (width, height), outline.max(0) * (width, height)
+        for _ in range(8):
+            area = width * height * rng.uniform(0.5, 1.0)
+            ratio = math.exp(rng.uniform(math.log(3 / 4), math.log(4 / 3)))
+            w, h = round(math.sqrt(area * ratio)), round(math.sqrt(area / ratio))
+            if w > width or h > height or x1 - x0 > w or y1 - y0 > h:
+                continue
+            left_range = (max(0, math.ceil(x1 - w)), min(width - w, math.floor(x0)))
+            top_range = (max(0, math.ceil(y1 - h)), min(height - h, math.floor(y0)))
+            if left_range[0] > left_range[1] or top_range[0] > top_range[1]:
+                continue
+            left, top = rng.integers(left_range[0], left_range[1] + 1), rng.integers(top_range[0], top_range[1] + 1)
+            image = image.crop((left, top, left + w, top + h)).resize((width, height), Image.BILINEAR)
+            offset, crop, size = np.asarray([left, top]), np.asarray([w, h]), np.asarray([width, height])
+            return image, lambda points: ((points * size - offset) / crop, np.ones(len(points), dtype=bool))
+        return image, None
+
+    def _rotate(self, image, lines, maps, rng):
+        width, height = image.size
+        angle = rng.uniform(-5, 5)
+        image = image.rotate(angle, resample=Image.BILINEAR, fillcolor=_fill(image))
+        c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+        size, centre = np.asarray([width, height]), np.asarray([width, height]) / 2
+
+        def page_map(points):
+            x, y = (points * size - centre).T
+            # PIL turns the page counter-clockwise on screen, with y pointing down
+            return (np.stack([x * c + y * s, -x * s + y * c], -1) + centre) / size, np.ones(len(points), dtype=bool)
+        return image, page_map
+
+    def _perspective(self, image, lines, maps, rng):
+        """
+        Perspective warp.
+        """
+        width, height = image.size
+        dx, dy = 0.2 * width / 2, 0.2 * height / 2
+        source = np.asarray([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]], dtype=np.float64)
+        target = source + np.asarray([[1, 1], [-1, 1], [-1, -1], [1, -1]]) * rng.uniform(0, 1, (4, 2)) * (dx, dy)
+        forward, inverse = _homography(source, target), _homography(target, source)
+        image = image.transform(image.size, Image.PERSPECTIVE, (inverse / inverse[2, 2]).ravel()[:8],
+                                resample=Image.BILINEAR, fillcolor=_fill(image))
+        size = np.asarray([width, height])
+
+        def page_map(points):
+            mapped = np.c_[points * size, np.ones(len(points))] @ forward.T
+            return mapped[:, :2] / mapped[:, 2:] / size, np.ones(len(points), dtype=bool)
+        return image, page_map

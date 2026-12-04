@@ -19,12 +19,12 @@ def _attention_call(q: torch.Tensor,
                     v: torch.Tensor,
                     mask: Optional[torch.Tensor],
                     dropout_p: float,
-                    is_causal: bool) -> torch.Tensor:
+                    is_causal: bool,
+                    enable_gqa: bool = False) -> torch.Tensor:
     # shape: [b, 1, s, s]
     if mask is not None:
         mask = mask[:, None, :, :]
 
-    # Flash attention from https://pytorch.org/blog/accelerating-large-language-models/
     return nn.functional.scaled_dot_product_attention(
         q,
         k,
@@ -32,6 +32,7 @@ def _attention_call(q: torch.Tensor,
         attn_mask=mask,
         dropout_p=dropout_p,
         is_causal=is_causal,
+        enable_gqa=enable_gqa,
     )
 
 
@@ -168,6 +169,9 @@ class MultiHeadAttention(nn.Module):
         """
         Deletes any cache.
         """
+        # Remove kv_cache from _modules so it reverts to a plain attribute,
+        # matching the state traced by torch.compile during training.
+        del self.kv_cache
         self.kv_cache = None
         self.cache_enabled = False
 
@@ -276,8 +280,7 @@ class MultiHeadAttention(nn.Module):
                 raise ValueError(
                     "Must provide y input or use kv_cache to enable streaming decoding"
                 )
-            k = self.kv_cache.k_cache
-            v = self.kv_cache.v_cache
+            k, v = self.kv_cache.get(b)
         else:
             # Update k and v shape, positional embeddings, and normalization
 
@@ -305,14 +308,6 @@ class MultiHeadAttention(nn.Module):
             if self.kv_cache is not None and self.cache_enabled:
                 k, v = self.kv_cache.update(k, v)
 
-        # If needed, expand the key and value tensors to have the same shape
-        # as the query tensor by copying values across the relevant dim
-        # k,v shape: [b, n_kv, s, h_d] -> [b, n_h, s, h_d]
-        if self.num_heads != self.num_kv_heads:
-            expand_shape = (b, self.num_kv_heads, q_per_kv, -1, self.head_dim)
-            k = k.unsqueeze(2).expand(expand_shape).flatten(1, 2)
-            v = v.unsqueeze(2).expand(expand_shape).flatten(1, 2)
-
         output = self._attention_call(
             q,
             k,
@@ -320,6 +315,7 @@ class MultiHeadAttention(nn.Module):
             mask=mask,
             dropout_p=self.attn_dropout if self.training else 0.0,
             is_causal=self.kv_cache is None and mask is None and self.is_causal,
+            enable_gqa=self.num_heads != self.num_kv_heads,
         )
 
         # reshape the output to be the same shape as the input

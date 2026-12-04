@@ -6,30 +6,19 @@ from PIL import Image
 from rich.logging import RichHandler
 from rich.traceback import install
 
-from .train import train, compile
-from .test import test
-from .ocr import ocr
-from .set_lang import set_lang
+from .compile import compile
 
 from .util import _load_config, to_ptl_device
 
 from kraken.registry import PRECISIONS
 from kraken.configs import Config, TrainingDataConfig
-from party.configs import (PartyRecognitionInferenceConfig,
-                            PartyRecognitionTrainingConfig,
-                            PartyRecognitionTrainingDataConfig)
+from party.configs import PartyRecognitionTrainingDataConfig
 
 
 def set_logger(logger=None, level=logging.ERROR):
     logger.addHandler(RichHandler(rich_tracebacks=True))
     logger.setLevel(level)
 
-
-# raise default max image size to 20k * 20k pixels
-Image.MAX_IMAGE_PIXELS = 20000 ** 2
-
-logging.captureWarnings(True)
-logger = logging.getLogger()
 
 APP_NAME = 'party'
 
@@ -46,11 +35,8 @@ Image.MAX_IMAGE_PIXELS = 20000 ** 2
 @click.group(context_settings=dict(show_default=True,
                                    default_map={**Config().__dict__,
                                                 **TrainingDataConfig().__dict__,
-                                                'compile': PartyRecognitionTrainingDataConfig().__dict__,
-                                                'train': {**PartyRecognitionTrainingConfig().__dict__, **PartyRecognitionTrainingDataConfig().__dict__},
-                                                'test': PartyRecognitionInferenceConfig().__dict__,
-                                                'ocr': PartyRecognitionInferenceConfig().__dict__}))
-@click.version_option()
+                                                'compile': PartyRecognitionTrainingDataConfig().__dict__}))
+@click.version_option(package_name='party-atr')
 @click.pass_context
 @click.option('-v', '--verbose', default=0, count=True)
 @click.option('-d', '--device', show_default=True,
@@ -95,18 +81,13 @@ def cli(ctx, **kwargs):
 
     if params['precision'] not in ['bf16-mixed', '32-true']:
         logger.warning(f'Selected float precision {params["precision"]} is not in '
-                       '[bf16-mixed, 32-true]. party training is known to be '
+                       '[bf16-mixed, 32-true]. party/fete training is known to be '
                        'unstable in bf16-true mode. Proceed with caution.')
 
     set_logger(logger, level=30 - min(10 * params['verbose'], 20))
 
 
 cli.add_command(compile)
-cli.add_command(train)
-cli.add_command(test)
-cli.add_command(ocr)
-cli.add_command(set_lang)
-
 
 if __name__ == '__main__':
     cli()

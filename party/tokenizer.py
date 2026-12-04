@@ -18,7 +18,7 @@ import logging
 
 from statistics import fmean
 
-from typing import List, TYPE_CHECKING, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from torch import IntTensor, FloatTensor
@@ -494,20 +494,20 @@ class OctetTokenizer(object):
 
     def encode(self,
                text: str,
-               langs: Optional[List[str]] = None,
+               langs: Optional[list[str]] = None,
                add_bos: bool = True,
-               add_eos: bool = True) -> List[int]:
+               add_eos: bool = True) -> list[int]:
         """
         Encode text into token IDs.
 
         Args:
             text: The input text to be encoded, unbatched.
-            langs: List of lang tokens to insert between BOS and first text token.
+            langs: list of lang tokens to insert between BOS and first text token.
             add_bos: Whether to prepend BOS to the input, defaults to True.
             add_eos: Whether to append EOS to the input, defaults to True.
 
         Returns:
-            List[int]: The encoded token IDs.
+            list[int]: The encoded token IDs.
         """
         tokens = []
         if add_bos:
@@ -520,7 +520,7 @@ class OctetTokenizer(object):
 
         return tokens
 
-    def decode(self, ids: 'IntTensor') -> Tuple[str, Set[str]]:
+    def decode(self, ids: 'IntTensor') -> tuple[str, list[str]]:
         """Decode a sequence of token IDs into a string and language tags.
 
         Args:
@@ -528,16 +528,20 @@ class OctetTokenizer(object):
 
         Returns:
             A tuple containing the decoded text and any language tags in
-            the input tensor.
+            the input tensor, preserving order of appearance.
         """
-        lang_ids = set(LANG_IDX_TO_ISO.get(int(id - LANG_OFFSET), 'und') for id in ids if id >= LANG_OFFSET)
-        ids = [id - OFFSET for id in ids if OFFSET <= id < LANG_OFFSET]
-        text = bytes(ids).decode("utf-8", errors="ignore")
+        ids_list = ids.tolist() if hasattr(ids, 'tolist') else list(ids)
+        lang_ids = list(dict.fromkeys(
+            LANG_IDX_TO_ISO.get(int(token_id - LANG_OFFSET), 'und')
+            for token_id in ids_list if token_id >= LANG_OFFSET
+        ))
+        byte_ids = [int(token_id - OFFSET) for token_id in ids_list if OFFSET <= token_id < LANG_OFFSET]
+        text = bytes(byte_ids).decode("utf-8", errors="ignore")
         return text, lang_ids
 
     def decode_with_confs(self,
                           ids: 'IntTensor',
-                          confidences: 'FloatTensor') -> Tuple[str, List[float], Set[str]]:
+                          confidences: 'FloatTensor') -> tuple[str, list[float], list[str]]:
         """Decode a sequence of token IDs into a string, computing average
         confidence scores for each Unicode code point, and extracting any
         contained language tags.
@@ -550,16 +554,22 @@ class OctetTokenizer(object):
             A tuple containing the decoded text, confidences for each code
             point, and any language tags in the input tensor.
         """
-        lang_ids = set(LANG_IDX_TO_ISO.get(int(id - LANG_OFFSET), 'und') for id in ids if id >= LANG_OFFSET)
-        ids = [id - OFFSET for id in ids if OFFSET <= id < LANG_OFFSET]
+        ids_list = ids.tolist() if hasattr(ids, 'tolist') else list(ids)
+        confs_list = confidences.tolist() if hasattr(confidences, 'tolist') else list(confidences)
+        lang_ids = list(dict.fromkeys(
+            LANG_IDX_TO_ISO.get(int(token_id - LANG_OFFSET), 'und')
+            for token_id in ids_list if token_id >= LANG_OFFSET
+        ))
         decoder = codecs.getincrementaldecoder('utf-8')(errors='strict')
         cs = []
         confs = []
         ics = []
-        confidences = confidences.tolist()
-        for id, conf in zip((id.to_bytes(1, 'big') for id in bytes(ids)), confidences):
+        for token_id, conf in zip(ids_list, confs_list):
+            if not (OFFSET <= token_id < LANG_OFFSET):
+                continue
+            byte = int(token_id - OFFSET).to_bytes(1, 'big')
             try:
-                c = decoder.decode(id)
+                c = decoder.decode(byte)
                 ics.append(conf)
                 if c:
                     cs.append(c)
@@ -567,4 +577,16 @@ class OctetTokenizer(object):
                     ics = []
             except UnicodeDecodeError as e:
                 logger.info(f'Unexpected byte value in token tensor: {e}')
+                decoder.reset()
+                ics = []
+                try:
+                    c = decoder.decode(byte)
+                    ics.append(conf)
+                    if c:
+                        cs.append(c)
+                        confs.append(fmean(ics))
+                        ics = []
+                except UnicodeDecodeError:
+                    decoder.reset()
+                    ics = []
         return ''.join(cs), confs, lang_ids

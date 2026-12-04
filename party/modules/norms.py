@@ -34,10 +34,9 @@ class RMSNorm(nn.Module):
         Returns:
             torch.Tensor: The normalized and scaled tensor having the same shape as ``x``.
         """
-        # computation is in fp32
         return F.rms_norm(
-            x.float(),
+            x,
             normalized_shape=self.normalized_shape,
-            weight=self.scale,
+            weight=self.scale.to(x.dtype),
             eps=self.eps,
-        ).to(x.dtype)
+        )

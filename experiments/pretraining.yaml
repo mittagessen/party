@@ -12,8 +12,6 @@ train:
     - /home/bkiessling/val.lst
   # directory to save checkpoints in
   checkpoint_path: /home/bkiessling/experiments/base_partyv2
-  # model variant
-  model_variant: base
   # text transforms
   normalization: NFD
   normalize_whitespace: true

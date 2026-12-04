@@ -4,7 +4,6 @@ num_workers: 4  # because of page-wise sampling it is not necessary to scale wor
             # number with batch size.
 num_threads: 1
 train:
-  model_variant: base
   # training data manifests
   training_data: 
     - /home/mittagessen/party_dataset/train.lst

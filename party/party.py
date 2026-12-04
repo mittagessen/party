@@ -14,58 +14,48 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Llama vision fusion model"""
+import logging
+import numpy as np
 import timm
 import torch
-import logging
 
+from PIL import Image
 from torch import nn
-import numpy as np
+from torch.nn import functional as F
 
-from dataclasses import replace
 from kraken.models import RecognitionBaseModel
-from kraken.containers import BaselineOCRRecord, BBoxOCRRecord
 from lightning.fabric import Fabric
 from collections.abc import Generator
 from typing import Optional, Union, TYPE_CHECKING, Any
 
 from party.modules import (PromptEncoder, MultiHeadAttention, FeedForward,
-                           TransformerSelfAttentionLayer, RMSNorm, TanhGate)
+                           TransformerCrossAttentionLayer, TransformerSelfAttentionLayer,
+                           RMSNorm, TanhGate)
 from party.tokenizer import OctetTokenizer
-from party.configs import get_model_variant, PartyRecognitionInferenceConfig
+from party.configs import PARTY_CONFIG, PartyRecognitionInferenceConfig
 from party.fusion import bytellama_vision_decoder
-from party.dataset import get_default_transforms, _to_curve, _to_bbox
+from party.dataset import get_default_transforms
+from party.geometry import bezier_points, line_geometry, make_ocr_record, normalize_images
 
 if TYPE_CHECKING:
-    from PIL import Image
     from kraken.configs import Config
-    from kraken.containers import Segmentation, ocr_record, BaselineLine
+    from kraken.containers import Segmentation, ocr_record
 
 logger = logging.getLogger(__name__)
 
 __all__ = ['PartyModel']
 
 
-def _box_prompt_fn(line: Union['BaselineLine', 'BBoxLine'],
-                   im_size: tuple[int, int]) -> Optional[list[float]]:
-    """
-    Converts a BBoxLine or BaselineLine to a bounding box representation.
-    """
+def _line_span(line, line_data: list[float], prompt_mode: str, im_size: tuple[int, int]) -> float:
+    """Pixel span of a normalized curve or box prompt for batch length bucketing."""
+    w, h = im_size
+    if prompt_mode == 'curves':
+        pts = bezier_points(line_data, 16) * (w, h)
+        return float(np.linalg.norm(np.diff(pts, axis=0), axis=1).sum())
+    bw, bh = line_data[6] * w, line_data[7] * h
     if line.type == 'bbox':
-        xmin, ymin, xmax, ymax = line.bbox
-        boundary = [(xmin, ymin), (xmax, ymax)]
-    else:
-        boundary = line.boundary
-    bbox = _to_bbox(boundary, im_size)
-    return bbox.as_py() if bbox is not None else None
-
-
-def _curve_prompt_fn(line: 'BaselineLine',
-                     im_size: tuple[int, int]) -> Optional[list[float]]:
-    """
-    Converts a BaselineLine to a cubic Bézier curve.
-    """
-    curve = _to_curve(line.baseline, im_size)
-    return curve.as_py() if curve is not None else None
+        return float(bh if line.text_direction.startswith('vertical') else bw)
+    return float(max(bw, bh))
 
 
 class SingleScaleAdapter(nn.Module):
@@ -115,37 +105,36 @@ class SingleScaleAdapter(nn.Module):
 
 class PartyModel(nn.Module, RecognitionBaseModel):
     """
-    The party fusion model.
+    The party fusion model with the published base architecture.
 
     Args:
-        encoder: A timm image encoder model
-        decoder: Text decoder model
-        encoder_embed_dim: Embedding dimension of the encoder
-        decoder_embed_dim: Embedding dimension of the decoder
+        image_size: (height, width) canvas for page images.
+        pretrained: loads pretrained encoder and decoder weights.
     """
     model_type = ['recognition']
-    _kraken_min_version = '6.0.0'
+    inference_config_cls = PartyRecognitionInferenceConfig
+    _kraken_min_version = '7.3.0'
     tokenizer = OctetTokenizer()
 
     def __init__(self, **kwargs):
         super().__init__()
+        # Older metadata may contain a variant; party has a fixed architecture.
+        kwargs.pop('model_variant', None)
 
         self.user_metadata: dict[str, Any] = {'accuracy': [],
                                               'metrics': []}
         self.user_metadata.update(kwargs)
 
-        model_variant = kwargs['model_variant']
         image_size = kwargs['image_size']
         pretrained = kwargs.get('pretrained', True)
-        variant = get_model_variant(model_variant)
 
         # 1. Build encoder
         timm.layers.use_fused_attn(experimental=True)
-        encoder = timm.create_model(variant['encoder']['name'],
+        encoder = timm.create_model(PARTY_CONFIG['encoder']['name'],
                                     pretrained=pretrained,
                                     img_size=image_size,
                                     features_only=True,
-                                    out_indices=variant['encoder']['out_indices'])
+                                    out_indices=PARTY_CONFIG['encoder']['out_indices'])
         encoder_embed_dim = encoder.feature_info.channels()[0]
         reduction = encoder.feature_info.reduction()[0]
         adapter_seq_len = (image_size[0] // reduction) * (image_size[1] // reduction)
@@ -153,19 +142,19 @@ class PartyModel(nn.Module, RecognitionBaseModel):
 
         # 2. Build decoder
         decoder = bytellama_vision_decoder(
-            pretrained=variant['decoder']['name'] if pretrained else None,
-            num_layers=variant['decoder']['num_layers'],
-            num_heads=variant['decoder']['num_heads'],
-            num_kv_heads=variant['decoder']['num_kv_heads'],
-            embed_dim=variant['decoder']['embed_dim'],
-            intermediate_dim=variant['decoder']['intermediate_dim'],
+            pretrained=PARTY_CONFIG['decoder']['name'] if pretrained else None,
+            num_layers=PARTY_CONFIG['decoder']['num_layers'],
+            num_heads=PARTY_CONFIG['decoder']['num_heads'],
+            num_kv_heads=PARTY_CONFIG['decoder']['num_kv_heads'],
+            embed_dim=PARTY_CONFIG['decoder']['embed_dim'],
+            intermediate_dim=PARTY_CONFIG['decoder']['intermediate_dim'],
             encoder_max_seq_len=adapter_seq_len,
-            fusion_interval=variant['fusion_interval'])
+            fusion_interval=PARTY_CONFIG['fusion_interval'])
         decoder_embed_dim = decoder.tok_embeddings.embedding_dim
 
         # 3. Build adapter
-        adapter = SingleScaleAdapter(num_layers=variant['adapter']['num_layers'],
-                                     num_heads=variant['adapter']['num_heads'],
+        adapter = SingleScaleAdapter(num_layers=PARTY_CONFIG['adapter']['num_layers'],
+                                     num_heads=PARTY_CONFIG['adapter']['num_heads'],
                                      encoder_embed_dim=encoder_embed_dim,
                                      decoder_embed_dim=decoder_embed_dim)
 
@@ -176,56 +165,6 @@ class PartyModel(nn.Module, RecognitionBaseModel):
                                  'decoder': decoder,
                                  'adapter': adapter,
                                  'line_embedding': line_embedding})
-
-        self.ready_for_generation = False
-
-    def setup_caches(self,
-                     batch_size: int,
-                     dtype: torch.dtype,
-                     *,
-                     encoder_max_seq_len: int = None,
-                     decoder_max_seq_len: int = None):
-        """
-        Sets up key-value attention caches for inference for ``self.decoder``.
-        For each layer in ``self.decoder.layers``:
-        - :class:`party.modules.TransformerSelfAttentionLayer` will use ``decoder_max_seq_len``.
-        - :class:`party.modules.TransformerCrossAttentionLayer` will use ``encoder_max_seq_len``.
-        - :class:`party.modules.fusion.FusionLayer` will use both ``decoder_max_seq_len`` and ``encoder_max_seq_len``.
-
-        Args:
-            batch_size (int): batch size for the caches.
-            dtype (torch.dtype): dtype for the caches.
-            encoder_max_seq_len (int): maximum encoder cache sequence length.
-            decoder_max_seq_len (int): maximum decoder cache sequence length.
-        """
-        self.nn['decoder'].setup_caches(batch_size,
-                                        dtype,
-                                        encoder_max_seq_len=encoder_max_seq_len,
-                                        decoder_max_seq_len=decoder_max_seq_len)
-        self._cache_batch_size = batch_size
-
-    def caches_are_setup(self) -> bool:
-        """
-        Check if the key value caches are setup. This means ``setup_caches`` has been called, and
-        the relevant attention modules in the model have created their ``KVCache``.
-        """
-        return self.nn['decoder'].caches_are_setup()
-
-    def caches_are_enabled(self) -> bool:
-        """
-        Checks if the key value caches are enabled. Once KV-caches have been setup, the relevant
-        attention modules will be "enabled" and all forward passes will update the caches. This behaviour
-        can be disabled without altering the state of the KV-caches by "disabling" the KV-caches
-        using :func:`~torchtune.modules.common_utils.disable_kv_cache`, upon which ``caches_are_enabled`` would return False.
-        """
-        return self.nn['decoder'].caches_are_enabled()
-
-    def reset_caches(self):
-        """
-        Resets KV-cache buffers on relevant attention modules to zero, and reset cache positions to zero,
-        without deleting or reallocating cache tensors.
-        """
-        self.nn['decoder'].reset_caches()
 
     def forward(self,
                 tokens: torch.Tensor,
@@ -295,166 +234,151 @@ class PartyModel(nn.Module, RecognitionBaseModel):
         Computes the encoder embeddings *without* adding the curve positional
         embeddings.
         """
+        if encoder_input.dtype == torch.uint8:
+            encoder_input = normalize_images(encoder_input, dtype=next(self.nn['encoder'].parameters()).dtype)
         # timm features_only returns a list; we always request a single stage.
         feature_map, = self.nn['encoder'](encoder_input)
         return self.nn['adapter'](feature_map)
 
-    def prepare_for_generation(self,
-                               batch_size: int,
-                               *,
-                               max_generated_tokens: int = 512) -> None:
+    def _project_page_kv(self, adapter_output: torch.Tensor) -> list[tuple[torch.Tensor, torch.Tensor]]:
         """
-        Allocates KV caches and primes the model for autoregressive decoding.
+        Projects page-level encoder embeddings once per cross-attention layer.
         """
-        self.eval()
-        decoder_max_seq_len = self.nn['decoder'].max_seq_len
-        if max_generated_tokens > decoder_max_seq_len:
-            logger.warning(f'max_generated_tokens ({max_generated_tokens}) exceeds decoder '
-                           f'max_seq_len ({decoder_max_seq_len}); clamping.')
-            max_generated_tokens = decoder_max_seq_len
-        self._batch_size = batch_size
-        self._max_generated_tokens = max_generated_tokens
-        self.setup_caches(batch_size=batch_size,
-                          encoder_max_seq_len=self.encoder_max_seq_len,
-                          decoder_max_seq_len=max_generated_tokens,
-                          dtype=next(self.parameters()).dtype)
+        b_page, s_y, _ = adapter_output.shape
+        page_kv = []
+        for module in self.nn['decoder'].modules():
+            if isinstance(module, TransformerCrossAttentionLayer):
+                attn = module.attn
+                k = attn.k_proj(adapter_output).view(b_page, s_y, attn.num_kv_heads, attn.head_dim).transpose(1, 2).contiguous()
+                v = attn.v_proj(adapter_output).view(b_page, s_y, attn.num_kv_heads, attn.head_dim).transpose(1, 2).contiguous()
+                page_kv.append((k, v))
+        return page_kv
+
+    def _line_encoder_caches(self,
+                             page_kv: list[tuple[torch.Tensor, torch.Tensor]],
+                             line_embeddings: torch.Tensor,
+                             start: int = 0,
+                             end: Optional[int] = None) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """
+        Combines pre-projected page K/Vs with additive per-line prompt K/Vs.
+        """
+        b = line_embeddings.shape[0]
+        cross_layers = [m.attn for m in self.nn['decoder'].modules() if isinstance(m, TransformerCrossAttentionLayer)]
+        caches = []
+        for attn, (k_page, v_page) in zip(cross_layers, page_kv):
+            emb = line_embeddings.to(attn.k_proj.weight.dtype)
+            k_line = F.linear(emb, attn.k_proj.weight).view(b, attn.num_kv_heads, 1, attn.head_dim)
+            v_line = F.linear(emb, attn.v_proj.weight).view(b, attn.num_kv_heads, 1, attn.head_dim)
+            kp = k_page if len(k_page) == 1 else k_page[start:end]
+            vp = v_page if len(v_page) == 1 else v_page[start:end]
+            k = kp + k_line.to(kp.dtype)
+            if attn.k_norm is not None:
+                k = attn.k_norm(k)
+            v = vp + v_line.to(vp.dtype)
+            caches.append((k, v))
+        return caches
 
     def prepare_for_inference(self, config: 'Config'):
         """
         Configures the model for inference.
         """
-        if self.ready_for_generation:
-            logger.debug('Model has already been prepared for generation!')
-
         if not isinstance(config, PartyRecognitionInferenceConfig):
             upgraded = PartyRecognitionInferenceConfig()
             upgraded.__dict__.update(config.__dict__)
             config = upgraded
 
         self._inf_config = config
+        self.eval()
+        self._fabric = Fabric(accelerator=config.accelerator,
+                              devices=config.device,
+                              precision=config.precision)
+        self.nn = self._fabric.to_device(self._fabric._precision.convert_module(self.nn))
         self.m_dtype = next(self.parameters()).dtype
-
-        self.prepare_for_generation(batch_size=config.batch_size,
-                                    max_generated_tokens=config.max_generated_tokens)
-
-        self._fabric = Fabric(accelerator=self._inf_config.accelerator,
-                              devices=self._inf_config.device,
-                              precision=self._inf_config.precision)
-
-        self.nn = self._fabric._precision.convert_module(self.nn)
-        self.nn = self._fabric.to_device(self.nn)
-
         self.im_transforms = get_default_transforms(self.user_metadata['image_size'], dtype=self.m_dtype)
 
-        self.ready_for_generation = True
+    def page_image(self, im: Image.Image) -> torch.Tensor:
+        """
+        Resizes an RGB page image to ``image_size`` as a ``(3, H, W)`` uint8 tensor.
+        """
+        height, width = self.user_metadata['image_size']
+        rgb = im.convert('RGB')
+        if rgb.size != (width, height):
+            rgb = rgb.resize((width, height), Image.BILINEAR)
+        return torch.from_numpy(np.array(rgb, copy=True)).permute(2, 0, 1).contiguous()
 
     @torch.inference_mode()
-    def predict(self, im: 'Image.Image', segmentation: 'Segmentation') -> Generator['ocr_record', None, None]:
-        with self._fabric.init_tensor():
-            image_input = self.im_transforms(im).unsqueeze(0)
+    def predict(self, im: Image.Image, segmentation: 'Segmentation') -> Generator['ocr_record', None, None]:
+        if not hasattr(self, '_inf_config'):
+            self.prepare_for_inference(PartyRecognitionInferenceConfig())
+        if not segmentation.lines:
+            return
+        config = self._inf_config
+        if config.prompt_mode == 'curves' and segmentation.type == 'bbox':
+            raise ValueError('Prompt mode set to curves but segmentation is of bounding box type.')
+        prompt_mode = config.prompt_mode or ('curves' if segmentation.type == 'baselines' else 'boxes')
 
-            if self._inf_config.prompt_mode == 'curves' and segmentation.type == 'bbox':
-                raise ValueError('Prompt mode set to curves but segmentation is of bounding box type.')
-            prompt_mode = self._inf_config.prompt_mode or (
-                'curves' if segmentation.type == 'baselines' else 'boxes')
+        records = [None] * len(segmentation.lines)
+        valid = []
+        for idx, line in enumerate(segmentation.lines):
+            geom = line_geometry(line, im.size)
+            line_data = geom['curve'] if prompt_mode == 'curves' else geom['bbox']
+            if line_data is None:
+                if config.raise_on_error:
+                    raise ValueError(f'Invalid {prompt_mode} prompt geometry for line {line.id}.')
+                logger.warning(f'Invalid prompt for line {line.id}; skipping.')
+                records[idx] = make_ocr_record(line, [], 1)
+                continue
+            valid.append((idx, _line_span(line, line_data, prompt_mode, im.size), line_data))
 
-            valid_lines = []
-            lines_data = []
-            for idx, line in enumerate(segmentation.lines):
-                line_data = _curve_prompt_fn(line, im.size) if prompt_mode == 'curves' else _box_prompt_fn(line, im.size)
-                if line_data is None:
-                    logger.info(f'Skipping line {idx} due to invalid prompt geometry.')
-                    continue
-                valid_lines.append(line)
-                lines_data.append(line_data)
-
-            if not lines_data:
-                logger.warning('No valid line prompts available for inference.')
-                return
-
-            lines = torch.tensor(lines_data).view(-1, 4, 2)
-
-            if self._inf_config.add_lang_token:
-                languages = [line.language or segmentation.language or None
-                             for line in valid_lines]
-            else:
-                languages = None
-
-            for (pred_text, pred_confs, pred_langs), line in zip(
-                self.predict_string(encoder_input=image_input,
-                                    curves=lines if prompt_mode == 'curves' else None,
-                                    boxes=lines if prompt_mode == 'boxes' else None,
-                                    languages=languages),
-                valid_lines
-            ):
-                line = replace(line, language=list(pred_langs) if pred_langs else None)
-                n_chars = len(pred_text)
-
-                if prompt_mode == 'curves':
-                    if n_chars > 0 and line.baseline:
-                        bl = np.array(line.baseline)
-                        seg_lengths = np.sqrt((np.diff(bl, axis=0)**2).sum(axis=1))
-                        total_length = seg_lengths.sum()
-                        step = total_length / n_chars
-                        cuts = [(int(i * step), int((i + 1) * step)) for i in range(n_chars)]
-                    else:
-                        cuts = []
-
-                    yield BaselineOCRRecord(prediction=pred_text,
-                                            cuts=cuts,
-                                            confidences=pred_confs,
-                                            line=line,
-                                            display_order=False)
-                else:
-                    bbox_line = line if line.type == 'bbox' else line.to_bbox(
-                        text_direction=segmentation.text_direction)
-                    if n_chars > 0:
-                        xmin, ymin, xmax, ymax = bbox_line.bbox
-                        step = (xmax - xmin) / n_chars
-                        cuts = [((int(xmin + i * step), ymin),
-                                 (int(xmin + (i + 1) * step), ymin),
-                                 (int(xmin + (i + 1) * step), ymax),
-                                 (int(xmin + i * step), ymax))
-                                for i in range(n_chars)]
-                    else:
-                        cuts = []
-
-                    yield BBoxOCRRecord(prediction=pred_text,
-                                        cuts=cuts,
-                                        confidences=pred_confs,
-                                        line=bbox_line,
-                                        display_order=False)
+        if valid:
+            if config.batch_size > 1 and len(valid) > config.batch_size:
+                valid.sort(key=lambda item: item[1])
+            device = next(self.nn.parameters()).device
+            image_input = self.page_image(im).unsqueeze(0).to(device)
+            indices = [item[0] for item in valid]
+            lines = torch.tensor([item[2] for item in valid], device=device).view(-1, 4, 2)
+            languages = ([segmentation.lines[i].language or segmentation.language or None for i in indices]
+                         if config.add_lang_token else None)
+            with self._fabric.autocast():
+                preds = list(self.predict_string(encoder_input=image_input,
+                                                 curves=lines if prompt_mode == 'curves' else None,
+                                                 boxes=lines if prompt_mode == 'boxes' else None,
+                                                 languages=languages,
+                                                 batch_size=config.batch_size,
+                                                 max_generated_tokens=config.max_generated_tokens))
+            for idx, (pred_text, pred_confs, pred_langs) in zip(indices, preds):
+                decoded = [(ch, i, i, conf) for i, (ch, conf) in enumerate(zip(pred_text, pred_confs))]
+                records[idx] = make_ocr_record(segmentation.lines[idx], decoded, len(decoded),
+                                               languages=pred_langs or None)
+        yield from records
 
     @torch.inference_mode()
     def predict_tokens(self,
-                       encoder_input: torch.FloatTensor,
+                       encoder_input: torch.Tensor,
                        curves: Optional[torch.FloatTensor] = None,
                        boxes: Optional[torch.FloatTensor] = None,
-                       languages: Optional[list[Optional[list[str]]]] = None) -> Generator[tuple[torch.Tensor, torch.Tensor], None, None]:
+                       languages: Optional[list[Optional[list[str]]]] = None,
+                       *,
+                       batch_size: Optional[int] = None,
+                       max_generated_tokens: Optional[int] = None) -> Generator[tuple[torch.Tensor, torch.Tensor], None, None]:
         """
-        Predicts text from an input page image and a number of cubic Bézier
-        curves.
+        Predicts token IDs and confidences from an input page image and line
+        prompts.
 
         Args:
             encoder_input: Image input for the encoder with shape ``1 x c x h x w``
+                           (normalized float or 8-bit uint8).
             curves: Curves to be embedded and added to the encoder embeddings (``n x 4 x 2``)
             boxes: Boxes to be embedded and added to the encoder embeddings (``n x 4 x 2``)
-            languages: Optional per-line language conditioning. One entry per
-                       line in ``curves``/``boxes``; each entry is either a
-                       list of ISO-639-3 language identifiers to be prepended
-                       to that line's prompt, or ``None`` to leave it
-                       unconditioned. Pass ``None`` (the default) to disable
-                       language conditioning for all lines. Lines with
-                       differing prompt lengths are left-padded; padding
-                       positions are masked out of both self- and
-                       cross-attention.
+            languages: Optional per-line language conditioning (list of ISO-639-3
+                       codes per line, or ``None``).
+            batch_size: Lines decoded in parallel per step.
+            max_generated_tokens: Maximum generated tokens per line after prompts.
 
         Yields:
-            One tensor of integer labels and one tensor of float confidences,
-            each with shape ``n x s`` where ``s` is the length of the longest
-            generated sequence or `max_generated_tokens`. BOS and EOS have
-            already been stripped from the token sequences. Entries beyond the
-            EOS are padded with zeroes.
+            ``(labels, confidences)`` tensors of shape ``(bsz, s)`` with BOS/EOS
+            and forced prompt tokens stripped and positions from EOS onward
+            padded with zeros.
         """
         if curves is not None and boxes is not None:
             raise ValueError('`curves` and `boxes` are mutually exclusive.')
@@ -467,155 +391,52 @@ class PartyModel(nn.Module, RecognitionBaseModel):
             raise ValueError(f'`languages` must contain one entry per line '
                              f'({n_lines}); got {len(languages)}.')
 
-        logger.debug('Computing encoder embeddings')
-        adapter_output = self.forward_encoder_embeddings(encoder_input)
-        device = adapter_output.device
+        config = getattr(self, '_inf_config', None)
+        if batch_size is None:
+            batch_size = config.batch_size if config is not None else PartyRecognitionInferenceConfig().batch_size
+        if max_generated_tokens is None:
+            max_generated_tokens = (config.max_generated_tokens if config is not None
+                                    else PartyRecognitionInferenceConfig().max_generated_tokens)
 
-        # Build per-line prompts (varying lengths when languages differ).
+        adapter_output = self.forward_encoder_embeddings(encoder_input)
+        page_kv = self._project_page_kv(adapter_output)
         line_prompts = [self.tokenizer.encode('',
                                               langs=languages[i] if languages is not None else None,
+                                              add_bos=False,
                                               add_eos=False)
                         for i in range(n_lines)]
 
-        eos_token = torch.tensor(self.tokenizer.eos_id, device=device, dtype=torch.long)
-        cache_size = self._max_generated_tokens
-
-        n_batches = (n_lines + self._batch_size - 1) // self._batch_size
-        for batch_idx in range(n_batches):
-            start = batch_idx * self._batch_size
-            end = min(start + self._batch_size, n_lines)
-            bsz = end - start
+        for start in range(0, n_lines, batch_size):
+            end = min(start + batch_size, n_lines)
             batch = line_pos[start:end]
-            batch_prompts = line_prompts[start:end]
-            prompt_lens = [len(p) for p in batch_prompts]
-            max_prompt_len = max(prompt_lens)
-
-            if max_prompt_len >= cache_size:
-                raise ValueError(f'Prompt length {max_prompt_len} leaves no room to '
-                                 f'generate within decoder cache ({cache_size}).')
-
-            pad_lens = torch.tensor([max_prompt_len - L for L in prompt_lens],
-                                    device=device, dtype=torch.long)
-
-            # Left-pad each line's prompt with pad_id so all rows end at column
-            # (max_prompt_len - 1) regardless of original prompt length.
-            prompt_tokens = torch.full((bsz, max_prompt_len),
-                                       fill_value=self.tokenizer.pad_id,
-                                       dtype=torch.long,
-                                       device=device)
-            for i, p in enumerate(batch_prompts):
-                prompt_tokens[i, -len(p):] = torch.tensor(p, dtype=torch.long, device=device)
-
-            self.reset_caches()
-
-            logger.info(f'Processing batch {batch_idx + 1} of {n_batches}')
-            if bsz != self._cache_batch_size:
-                logger.debug(f'Resizing caches ({self._cache_batch_size} -> {bsz})')
-                self.setup_caches(batch_size=bsz,
-                                  encoder_max_seq_len=self.encoder_max_seq_len,
-                                  decoder_max_seq_len=cache_size,
-                                  dtype=next(self.nn['encoder'].parameters()).dtype)
-
-            logger.debug('Computing additive line embeddings.')
             line_embeddings = self.nn['line_embedding'](curves=batch if curves is not None else None,
                                                         boxes=batch if boxes is not None else None)
-            encoder_hidden_states = adapter_output + line_embeddings.unsqueeze(1)
-
-            # Self-attention mask, shape [bsz, max_prompt_len, cache_size]:
-            # - real query rows attend causally to real key positions only,
-            # - pad query rows get a diagonal-only mask (outputs ignored) to
-            #   prevent all-False rows from producing NaNs in softmax.
-            q_pos = torch.arange(max_prompt_len, device=device).view(1, -1, 1)
-            k_pos = torch.arange(cache_size, device=device).view(1, 1, -1)
-            pad_lens_v = pad_lens.view(-1, 1, 1)
-            real_q = q_pos >= pad_lens_v
-            real_k = k_pos >= pad_lens_v
-            prefill_mask = (real_q & real_k & (k_pos <= q_pos)) | (~real_q & (k_pos == q_pos))
-
-            # Encoder mask: real query rows attend to all encoder embeddings;
-            # pad rows have all-False rows, which TransformerCrossAttentionLayer
-            # handles via its skip-mask path.
-            encoder_mask = real_q.expand(-1, -1, self.encoder_max_seq_len).contiguous()
-
-            logger.debug('Prefilling cache.')
-            logits = self.forward(tokens=prompt_tokens,
-                                  encoder_hidden_states=encoder_hidden_states,
-                                  encoder_mask=encoder_mask,
-                                  mask=prefill_mask,
-                                  input_pos=torch.arange(0, max_prompt_len, device=device))
-            tokens = torch.argmax(logits, dim=-1)[:, -1:]
-            confs = logits[:, -1].softmax(-1)
-            generated_tokens = [tokens[:, -1]]
-            generated_confidences = [confs.gather(-1, tokens).squeeze(1)]
-            logger.debug(f'Generated {generated_tokens[-1]} with conf {generated_confidences[-1]}')
-            curr_pos = max_prompt_len
-
-            # keeps track of EOS tokens emitted by each sequence in a batch
-            eos_token_reached = torch.zeros(bsz, dtype=torch.bool, device=device)
-            eos_token_reached |= tokens[:, -1] == eos_token
-
-            # mask used for setting all values from EOS token to pad_id in output sequences.
-            eos_token_mask = torch.ones(bsz, 0, dtype=torch.int32, device=device)
-
-            if not eos_token_reached.all():
-                for _ in range(cache_size - max_prompt_len - 1):
-                    logger.debug('Generating...')
-                    eos_token_mask = torch.cat([eos_token_mask,
-                                                ~eos_token_reached.reshape(bsz, 1)], dim=-1)
-
-                    # Step mask: each row can attend to its real key range
-                    # [pad_lens[b], curr_pos].
-                    step_mask = (k_pos >= pad_lens_v) & (k_pos <= curr_pos)
-
-                    logits = self.forward(tokens=tokens.clone(),
-                                          mask=step_mask,
-                                          input_pos=torch.tensor([curr_pos], device=device))
-                    tokens = torch.argmax(logits, dim=-1)
-                    confs = logits[:, -1].softmax(-1)
-                    generated_tokens.append(tokens[:, -1])
-                    generated_confidences.append(confs.gather(-1, tokens).squeeze(1))
-                    logger.debug(f'Generated {generated_tokens[-1]} with conf {generated_confidences[-1]}')
-
-                    curr_pos += 1
-                    eos_token_reached |= tokens[:, -1] == eos_token
-                    if eos_token_reached.all():
-                        break
-
-            eos_token_mask = torch.cat([eos_token_mask,
-                                        ~eos_token_reached.reshape(bsz, 1)], dim=-1)
-
-            # mask out generated tokens beyond EOS token
-            generated_tokens = torch.stack(generated_tokens).T
-            generated_confidences = torch.stack(generated_confidences).T
-
-            generated_tokens *= eos_token_mask
-            generated_confidences *= eos_token_mask
-            yield generated_tokens[..., :-1], generated_confidences[..., :-1]
+            encoder_caches = self._line_encoder_caches(page_kv, line_embeddings, start, end)
+            yield self.nn['decoder'].generate(bos_id=self.tokenizer.bos_id,
+                                              eos_id=self.tokenizer.eos_id,
+                                              prompts=line_prompts[start:end],
+                                              max_generated_tokens=max_generated_tokens,
+                                              encoder_caches=encoder_caches)
 
     @torch.inference_mode()
     def predict_string(self,
                        encoder_input: torch.FloatTensor,
                        curves: Optional[torch.FloatTensor] = None,
                        boxes: Optional[torch.FloatTensor] = None,
-                       languages: Optional[list[Optional[list[str]]]] = None) -> Generator[str, None, None]:
+                       languages: Optional[list[Optional[list[str]]]] = None,
+                       *,
+                       batch_size: Optional[int] = None,
+                       max_generated_tokens: Optional[int] = None) -> Generator[tuple[str, list[float], list[str]], None, None]:
         """
-        Predicts text from an input page image and a number of cubic Bézier
-        curves.
-
-        Args:
-            encoder_input: Image input for the encoder with shape ``[1 x c x h x w]``
-            curves: Curves to be embedded and added to the encoder embeddings (``n x 4 x 2``)
-            languages: Optional per-line language conditioning. One entry per
-                       input line; each entry is a list of ISO-639-3 language
-                       identifiers for that line, or ``None`` to leave it
-                       unconditioned. Pass ``None`` (default) to disable
-                       language conditioning for all lines.
-
-        Yields:
+        Predicts decoded strings, per-character confidences, and predicted
+        languages from an input page image and line prompts.
         """
         for preds, confs in self.predict_tokens(encoder_input=encoder_input,
                                                 curves=curves,
                                                 boxes=boxes,
-                                                languages=languages):
+                                                languages=languages,
+                                                batch_size=batch_size,
+                                                max_generated_tokens=max_generated_tokens):
             for pred, conf in zip(preds, confs):
-                yield self.tokenizer.decode_with_confs(pred[pred != 0], conf)
+                mask = pred != 0
+                yield self.tokenizer.decode_with_confs(pred[mask], conf[mask])
